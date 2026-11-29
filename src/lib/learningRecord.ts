@@ -1,3 +1,4 @@
+import { onDataReplaced } from './dataReload';
 import { useSyncExternalStore } from 'react';
 import GRAMMAR_CATEGORIES from '../data/grammarTopics.json';
 
@@ -47,6 +48,10 @@ function load(): AnswerEvent[] {
 
 let events: AnswerEvent[] = load();
 const listeners = new Set<() => void>();
+onDataReplaced(() => {
+  events = load();
+  listeners.forEach(l => l());
+});
 
 export function recordAnswer(e: Omit<AnswerEvent, 'at'>) {
   if (!e.concept) return;

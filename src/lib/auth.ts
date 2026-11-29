@@ -3,7 +3,7 @@ import type { Session } from '@supabase/supabase-js';
 import { Browser } from '@capacitor/browser';
 import { supabase } from './supabase';
 import { isNative } from './runtime';
-import { syncAfterSignIn, syncBeforeSignOut, type MergeChoice } from './cloudSync';
+import { forgetAccountData, syncAfterSignIn, syncBeforeSignOut, type MergeChoice } from './cloudSync';
 import { getUserProfile, updateUserProfile, usernameFrom } from './userProfile';
 import { bootNotifications } from './notifications';
 import type { MembershipPlan } from './plan';
@@ -48,6 +48,7 @@ export async function accessToken(): Promise<string | null> {
 async function loadPlan(userId: string) {
   if (!supabase) return;
   const { data } = await supabase.from('entitlements').select('plan,expires_at').eq('user_id', userId).maybeSingle();
+  if (state.session?.user.id !== userId) return; // signed out, or another account, meanwhile
   const active = data && data.plan === 'premium' && (!data.expires_at || new Date(data.expires_at) > new Date());
   const plan: MembershipPlan = active ? 'premium' : 'free';
   set({ plan, planExpiresAt: active ? data?.expires_at ?? null : null });
@@ -237,7 +238,15 @@ export async function finishPasswordRecovery(newPassword: string): Promise<void>
 export async function mergeAfterSignIn(choice?: MergeChoice): Promise<'done' | 'choose'> {
   const id = state.session?.user.id ?? (await supabase?.auth.getSession())?.data.session?.user.id;
   if (!id) return 'done';
-  return syncAfterSignIn(id, choice);
+  const result = await syncAfterSignIn(id, choice);
+  if (result === 'done') {
+    // The account's documents were just read in: the name and the plan (which only the
+    // server decides) go on top of them, and the reminders follow the account's settings.
+    adoptAccountName(state.session);
+    await Promise.race([loadPlan(id).catch(() => {}), new Promise(resolve => window.setTimeout(resolve, 3000))]);
+    bootNotifications();
+  }
+  return result;
 }
 
 export async function signOut(): Promise<void> {
@@ -246,4 +255,14 @@ export async function signOut(): Promise<void> {
   // Without a connection the server call fails and the session would stay on the phone.
   const { error } = await supabase.auth.signOut();
   if (error) await supabase.auth.signOut({ scope: 'local' });
+  forgetAccountData();
+}
+
+/* After the server deleted the account: the session and everything on this device go. */
+export async function leaveDeletedAccount(): Promise<void> {
+  if (supabase) {
+    const { error } = await supabase.auth.signOut();
+    if (error) await supabase.auth.signOut({ scope: 'local' });
+  }
+  forgetAccountData(true);
 }

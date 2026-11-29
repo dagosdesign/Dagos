@@ -6,6 +6,7 @@ import PlanLimitCard from '../components/PlanLimitCard';
 import { VOCABULARY, recordAnswer } from '../lib/learningRecord';
 import { playCorrect, playWrong } from '../lib/sfx';
 import { useUserProfile } from '../lib/userProfile';
+import { noteLevelPassed } from '../lib/appReview';
 import {
   ARROW_EXIT,
   DIFFICULTIES,
@@ -175,6 +176,7 @@ export default function CrosswordsScreen({ onExit, onImmersive, recordQuizXp }: 
         if (done.changed) {
           setEarned(jokersFor(puzzle.level));
           recordQuizXp(puzzle.entries.length);
+          noteLevelPassed();
           window.setTimeout(() => setView('complete'), 650);
         }
         return;

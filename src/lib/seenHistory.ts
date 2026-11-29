@@ -12,12 +12,15 @@
  *             same question in disguise
  */
 
+import { onDataReplaced } from './dataReload';
+
 interface Stored {
   ids: string[];
   families: Record<string, number>;
 }
 
 const cache = new Map<string, { ids: Set<string>; families: Map<string, number> }>();
+onDataReplaced(() => cache.clear());
 
 function storageKey(game: string) {
   return `lex_seen_${game}`;

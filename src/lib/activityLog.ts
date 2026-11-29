@@ -1,3 +1,4 @@
+import { onDataReplaced } from './dataReload';
 import { useSyncExternalStore } from 'react';
 import { updateUserProfile } from './userProfile';
 
@@ -55,6 +56,11 @@ let entries: ActivityEntry[] = read(LOG_KEY, []);
 let buckets: TimeBuckets = read(TIME_KEY, {});
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach(l => l());
+onDataReplaced(() => {
+  entries = read(LOG_KEY, []);
+  buckets = read(TIME_KEY, {});
+  notify();
+});
 
 export function dayKey(d = new Date()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;

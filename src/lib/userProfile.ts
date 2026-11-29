@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { MembershipPlan } from './plan';
 import { cloudEnabled } from './supabase';
+import { onDataReplaced } from './dataReload';
 
 /* The student's profile: identity, membership and placement level. One shared
    store, so a change made on the Profile page (an upgrade, a new level, a new
@@ -95,6 +96,10 @@ function load(): UserProfile {
 
 let current: UserProfile = load();
 const listeners = new Set<() => void>();
+onDataReplaced(() => {
+  current = load();
+  listeners.forEach(l => l());
+});
 
 function persist() {
   try {

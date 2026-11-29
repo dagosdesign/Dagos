@@ -23,6 +23,7 @@ import AccountPage from './profile/AccountPage';
 import HelpSupportPage from './profile/HelpSupportPage';
 import SignInPage from './profile/SignInPage';
 import { signOut, useAuth } from '../lib/auth';
+import { dataReplaced } from '../lib/dataReload';
 import { WELCOME_SEEN_KEY } from './WelcomeScreen';
 import { cloudEnabled } from '../lib/supabase';
 import LegalPage from './profile/LegalPage';
@@ -50,6 +51,7 @@ export default function ProfileScreen(props: ProfileScreenProps) {
   const [page, setPage] = useState<ProfilePage | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     if (!toast) return;
@@ -229,7 +231,7 @@ export default function ProfileScreen(props: ProfileScreenProps) {
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={() => setConfirmLogout(false)}
+            onClick={() => !loggingOut && setConfirmLogout(false)}
           >
             <div
               className="w-full max-w-md rounded-[22px] border p-5 space-y-4"
@@ -249,6 +251,7 @@ export default function ProfileScreen(props: ProfileScreenProps) {
               <div className="flex gap-2">
                 <button
                   type="button"
+                  disabled={loggingOut}
                   onClick={() => setConfirmLogout(false)}
                   className="flex-1 rounded-2xl border py-3 text-[14px] font-medium cursor-pointer"
                   style={{ borderColor: C.border, color: C.text }}
@@ -257,36 +260,33 @@ export default function ProfileScreen(props: ProfileScreenProps) {
                 </button>
                 <button
                   type="button"
+                  disabled={loggingOut}
                   onClick={async () => {
-                    setConfirmLogout(false);
+                    if (!cloudEnabled) {
+                      setConfirmLogout(false);
+                      signOutProfile();
+                      setToast('Logged out');
+                      return;
+                    }
+                    // Back to the welcome screen, without restarting the app.
+                    setLoggingOut(true);
+                    try {
+                      localStorage.removeItem(WELCOME_SEEN_KEY); // the next student on this device is welcomed again
+                    } catch {
+                      /* ignore */
+                    }
                     if (auth.session) {
-                      // The account's data is saved, then leaves this device; the app starts again as a guest.
+                      // The account's data is saved, then leaves this device.
                       await signOut();
-                      try {
-                        localStorage.removeItem(WELCOME_SEEN_KEY); // the next student on this device is welcomed again
-                      } catch {
-                        /* ignore */
-                      }
-                      window.location.reload();
                       return;
                     }
                     signOutProfile();
-                    if (cloudEnabled) {
-                      // A guest leaves too: back to the welcome screen, as after an account log-out.
-                      try {
-                        localStorage.removeItem(WELCOME_SEEN_KEY);
-                      } catch {
-                        /* ignore */
-                      }
-                      window.location.reload();
-                      return;
-                    }
-                    setToast('Logged out');
+                    dataReplaced();
                   }}
                   className="flex-1 rounded-2xl py-3 text-[14px] font-semibold cursor-pointer"
                   style={{ background: C.text, color: '#0B0B0B' }}
                 >
-                  Log Out
+                  {loggingOut ? 'Logging out…' : 'Log Out'}
                 </button>
               </div>
             </div>

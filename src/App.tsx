@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { Fragment, useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import { ChevronLeft } from 'lucide-react';
 import { NavTab } from './types';
 import { useLexProgress } from './hooks/useLexProgress';
@@ -39,6 +39,7 @@ import { spendGame, spendGrammarActivity, spendListeningActivity } from './lib/d
 import { pronounce } from './lib/pronounce';
 import { ActivityKind, addLearningMinutes, logActivity, TimeCategory } from './lib/activityLog';
 import { apiUrl } from './lib/runtime';
+import { dataVersion, subscribeDataVersion } from './lib/dataReload';
 
 interface PracticeHistoryItem {
   id: string;
@@ -62,7 +63,21 @@ const METHOD_TITLE: Record<PracticeMethod, string> = {
   Test: 'Word test',
 };
 
+/* Signing in can replace all of the student's data: the screens then start over from it,
+   on the home screen. The sign-in gate stays in place and covers the change. */
 export default function App() {
+  const version = useSyncExternalStore(subscribeDataVersion, dataVersion, dataVersion);
+  return (
+    <>
+      <Fragment key={version}>
+        <AppScreens />
+      </Fragment>
+      <AccountSyncGate />
+    </>
+  );
+}
+
+function AppScreens() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [showProgress, setShowProgress] = useState(false);
   const [pendingQuizCategory, setPendingQuizCategory] = useState<string | null>(null);
@@ -514,8 +529,6 @@ export default function App() {
           </div>
         </div>
       )}
-
-      <AccountSyncGate />
 
       {showWelcome && <WelcomeScreen onDone={() => setWelcomeDone(true)} />}
 

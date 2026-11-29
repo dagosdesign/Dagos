@@ -8,6 +8,8 @@
  *   - passing the final level marks the whole journey finished, with no level after it
  */
 
+import { noteLevelPassed } from './appReview';
+
 export interface LevelProgress {
   highestUnlockedLevel: number;
   completedLevels: number[];
@@ -66,6 +68,8 @@ export function recordLevelAttempt(
       : p.highestUnlockedLevel,
     finished: p.finished || (passed && level === maxLevel),
   };
+  // A first pass of a level is a good moment to ask for a store review (rarely; see appReview).
+  if (passed && !p.completedLevels.includes(level)) noteLevelPassed();
   return { progress: next, passed };
 }
 

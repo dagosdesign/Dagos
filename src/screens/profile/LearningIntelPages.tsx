@@ -1,3 +1,4 @@
+import { dataVersion } from '../../lib/dataReload';
 import { useEffect, useMemo, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { C, Card, GhostButton, GoldButton, SubPage } from '../../components/profile/ui';
@@ -109,6 +110,7 @@ export function useLearningInsight() {
       profile.placementTestCompleted ? `${profile.level} ${profile.levelName}` : null,
       learningTimeFor('month', buckets).byCategory
     );
+    const version = dataVersion();
     insightRequest = apiFetch('/api/learning-insight', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -117,6 +119,7 @@ export function useLearningInsight() {
       .then(r => r.json().then(body => ({ ok: r.ok, body })))
       .then(({ ok, body }) => {
         if (!ok || !body.preview) throw new Error('insight failed');
+        if (version !== dataVersion()) return; // another student's data by now
         const next: StoredInsight = { basedOn: analysis.totalAnswers, at: Date.now(), preview: body.preview, detail: body.detail };
         localStorage.setItem(INSIGHT_KEY, JSON.stringify(next));
         setInsight(next);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { finishPasswordRecovery, mergeAfterSignIn, useAuth } from '../lib/auth';
 import { syncOwner, type MergeChoice } from '../lib/cloudSync';
 
@@ -9,12 +10,13 @@ import { syncOwner, type MergeChoice } from '../lib/cloudSync';
    - an empty device takes the account's data;
    - when both hold learning data, the student chooses which one to keep.
 
-   The app then starts again so that every screen reads the merged data. */
+   Meanwhile a quiet cover lies over the app; the screens re-read the merged data under it
+   (lib/dataReload) and it fades into the home screen - the app is never restarted. */
 export default function AccountSyncGate() {
   const { ready, session, recovery } = useAuth();
   const [newPassword, setNewPassword] = useState('');
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
-  const [choose, setChoose] = useState(false);
+  const [status, setStatus] = useState<'idle' | 'choose' | 'failed' | 'later'>('idle');
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
 
@@ -36,12 +38,13 @@ export default function AccountSyncGate() {
     if (running.current) return;
     running.current = true;
     setBusy(true);
+    setStatus('idle');
     try {
       const result = await mergeAfterSignIn(choice);
-      if (result === 'choose') setChoose(true);
-      else window.location.reload();
+      if (result === 'choose') setStatus('choose');
     } catch (err) {
       console.warn('[sync] sign-in merge failed', err);
+      setStatus('failed');
     } finally {
       running.current = false;
       setBusy(false);
@@ -115,7 +118,58 @@ export default function AccountSyncGate() {
     );
   }
 
-  if (!choose) return null;
+  // Signed in, but the account's data is not here yet.
+  const merging = status === 'idle' && ready && !!session && (busy || syncOwner() !== session.user.id);
+
+  // (Signed out in the meantime: nothing left to ask.)
+  if (!session || (status !== 'choose' && status !== 'failed')) {
+    return (
+      <AnimatePresence>
+        {merging && (
+          <motion.div
+            key="merging"
+            className="fixed inset-0 z-[90] flex flex-col items-center justify-center gap-5 font-sans"
+            style={{ background: '#050505' }}
+            initial={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.4, ease: 'easeOut' }}
+            role="status"
+            aria-label="Signing in"
+          >
+            <span className="w-8 h-8 rounded-full border-2 border-[#F5B82E]/25 border-t-[#F5B82E] animate-spin" />
+            <p className="text-[14px] text-[#A5A5A5]">Getting your progress ready…</p>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    );
+  }
+
+  if (status === 'failed') {
+    return (
+      <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.82)' }} role="alertdialog" aria-modal="true">
+        <div className="w-full max-w-md rounded-[24px] border border-[#262626] bg-[#0B0B0B] p-5 space-y-4">
+          <p className="text-[18px] font-semibold text-white">Your progress could not be loaded</p>
+          <p className="text-[14px] leading-relaxed text-[#A5A5A5]">
+            You are signed in, but your account's data did not arrive. Check your connection and try again.
+          </p>
+          <button
+            type="button"
+            onClick={() => void run()}
+            className="w-full rounded-2xl py-3.5 text-[15px] font-semibold bg-[#F5B82E] text-[#0B0B0B] cursor-pointer"
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatus('later')}
+            className="w-full rounded-2xl border border-[#262626] py-3.5 text-[15px] font-medium text-white cursor-pointer"
+          >
+            Later
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.82)' }} role="dialog" aria-modal="true">
@@ -128,7 +182,6 @@ export default function AccountSyncGate() {
           type="button"
           disabled={busy}
           onClick={() => {
-            setChoose(false);
             void run('cloud');
           }}
           className="w-full rounded-2xl py-3.5 text-[15px] font-semibold bg-[#F5B82E] text-[#0B0B0B] cursor-pointer disabled:opacity-60"
@@ -139,7 +192,6 @@ export default function AccountSyncGate() {
           type="button"
           disabled={busy}
           onClick={() => {
-            setChoose(false);
             void run('device');
           }}
           className="w-full rounded-2xl border border-[#262626] py-3.5 text-[15px] font-medium text-white cursor-pointer disabled:opacity-60"

@@ -2,8 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { Bell, Database, FileText, History, Info, LifeBuoy, LogOut, RotateCcw, Shield, Target, Trash2, UserRound } from 'lucide-react';
 import { C, Card, GhostButton, MenuList, ProfileMenuItem, SubPage } from '../../components/profile/ui';
 import { apiFetch } from '../../lib/api';
-import { useAuth } from '../../lib/auth';
-import { supabase } from '../../lib/supabase';
+import { leaveDeletedAccount, useAuth } from '../../lib/auth';
 import { clearLearningRecord } from '../../lib/learningRecord';
 import { clearActivityHistory } from '../../lib/activityLog';
 import type { ProfilePage } from '../../components/profile/ProfileFeatures';
@@ -79,30 +78,28 @@ function DeleteAccountDialog({ onClose }: { onClose: () => void }) {
   const [reason, setReason] = useState<string | null>(null);
   const [understood, setUnderstood] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const auth = useAuth();
   const deleteEverything = async () => {
     setError(null);
+    setBusy(true);
     if (auth.session) {
       // A real account: the server deletes the user and everything stored for it.
       try {
         const r = await apiFetch('/api/account/delete-user', { method: 'POST' });
         if (!r.ok) {
           const body = await r.json().catch(() => ({}));
+          setBusy(false);
           return setError(body.message || 'Your account could not be deleted. Please try again.');
         }
-        await supabase?.auth.signOut();
       } catch {
+        setBusy(false);
         return setError('No connection. Your account was not deleted - please try again.');
       }
     }
-    try {
-      localStorage.clear();
-      sessionStorage.clear();
-    } catch {
-      /* ignore */
-    }
-    window.location.reload();
+    // Back to the welcome screen, with nothing left on this device.
+    await leaveDeletedAccount();
   };
 
   return (
@@ -196,9 +193,9 @@ function DeleteAccountDialog({ onClose }: { onClose: () => void }) {
               </p>
             )}
             <div className="flex gap-2">
-              <GhostButton onClick={onClose}>Cancel</GhostButton>
-              <DangerButton disabled={!understood} onClick={deleteEverything}>
-                Delete Account
+              {!busy && <GhostButton onClick={onClose}>Cancel</GhostButton>}
+              <DangerButton disabled={!understood || busy} onClick={deleteEverything}>
+                {busy ? 'Deleting…' : 'Delete Account'}
               </DangerButton>
             </div>
           </>

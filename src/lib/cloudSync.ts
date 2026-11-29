@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { supabase as realClient } from './supabase';
+import { dataReplaced } from './dataReload';
 
 // The client is a variable only so that the sync rules can be tested against a fake cloud.
 let supabase: SupabaseClient | null = realClient;
@@ -150,9 +151,9 @@ interface Row {
   updated_at: string;
 }
 
-async function fetchRemote(): Promise<Row[]> {
-  if (!supabase || !userId) return [];
-  const { data, error } = await supabase.from('user_state').select('key,value,updated_at').eq('user_id', userId);
+async function fetchRemote(id: string): Promise<Row[]> {
+  if (!supabase) return [];
+  const { data, error } = await supabase.from('user_state').select('key,value,updated_at').eq('user_id', id);
   if (error) throw error;
   return (data ?? []) as Row[];
 }
@@ -196,7 +197,7 @@ export async function startCloudSync(timeoutMs = 3500): Promise<void> {
     userId = data.session?.user.id ?? null;
     if (!userId || meta.userId !== userId) return; // signed out, or a sign-in that still has to be merged
     const rows = await Promise.race([
-      fetchRemote(),
+      fetchRemote(userId),
       new Promise<Row[]>(resolve => window.setTimeout(() => resolve([]), timeoutMs)),
     ]);
     applyRemote(rows);
@@ -210,14 +211,20 @@ export async function startCloudSync(timeoutMs = 3500): Promise<void> {
 export const syncOwner = () => meta.userId;
 
 export type MergeChoice = 'cloud' | 'device';
+const MERGE_TIMEOUT = 12000;
 
 /* SIGN-IN: decides how this device and the account come together.
    Returns 'choose' when both sides hold learning data and the student has to pick. */
 export async function syncAfterSignIn(id: string, choice?: MergeChoice): Promise<'done' | 'choose'> {
   if (!supabase) return 'done';
   patchStorage();
-  userId = id;
-  const rows = await fetchRemote();
+  // Nothing is sent to the account before its own data has been read: a failed read must
+  // not let this device's guest data overwrite it.
+  userId = null;
+  const rows = await Promise.race([
+    fetchRemote(id),
+    new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('sync_timeout')), MERGE_TIMEOUT)),
+  ]);
   const sameOwner = meta.userId === id;
 
   if (sameOwner) {
@@ -237,26 +244,39 @@ export async function syncAfterSignIn(id: string, choice?: MergeChoice): Promise
   } else if (choice === 'device') {
     meta = { userId: id, remoteAt: {}, dirty: localKeys() };
   } else {
-    userId = null; // nothing is touched until the student chooses
-    return 'choose';
+    return 'choose'; // nothing is touched until the student chooses
   }
 
+  userId = id;
   meta.userId = id;
   saveMeta();
-  await pushNow();
+  dataReplaced();
+  void pushNow();
   return 'done';
 }
 
-/* SIGN-OUT: the last changes are saved, then the account's data leaves this device. */
-export async function syncBeforeSignOut(): Promise<void> {
-  await pushNow();
+/* SIGN-OUT, in two steps: the last changes are saved while the session is still there ... */
+export const syncBeforeSignOut = pushNow;
+
+/* ... and once it is over, the account's data leaves this device ('all': everything the
+   app stored here goes, for a deleted account). The screens start over in the same tick. */
+export function forgetAccountData(all = false): void {
+  window.clearTimeout(pushTimer);
   userId = null;
   applyingRemote = true;
   try {
-    for (const key of localKeys()) rawRemove.call(localStorage, key);
+    if (all) {
+      localStorage.clear();
+      sessionStorage.clear();
+    } else {
+      for (const key of localKeys()) rawRemove.call(localStorage, key);
+    }
+  } catch {
+    /* ignore */
   } finally {
     applyingRemote = false;
   }
   meta = { userId: null, remoteAt: {}, dirty: [] };
-  saveMeta();
+  if (!all) saveMeta();
+  dataReplaced();
 }

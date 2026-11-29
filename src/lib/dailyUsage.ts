@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { featuresFor, remaining } from './plan';
 import { getUserProfile } from './userProfile';
+import { onDataReplaced } from './dataReload';
 
 /* Today's use of the limited parts of the app. It starts over every day.
    - words: the distinct words studied today; a word already studied today can
@@ -44,6 +45,10 @@ function load(): DailyUsage {
 
 let current = load();
 const listeners = new Set<() => void>();
+onDataReplaced(() => {
+  current = load();
+  listeners.forEach(l => l());
+});
 
 function commit(next: DailyUsage) {
   current = next;

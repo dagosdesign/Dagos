@@ -1,3 +1,4 @@
+import { dataVersion } from "../../lib/dataReload";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { SubPage } from "../../components/profile/ui";
@@ -120,6 +121,7 @@ function useRecommendation(a: Analysis, filter: SkillFilter) {
   useEffect(() => {
     if (!stale || inFlight.has(filter)) return;
     inFlight.add(filter);
+    const version = dataVersion();
     setLoading(true);
     apiFetch("/api/performance-recommendation", {
       method: "POST",
@@ -129,6 +131,7 @@ function useRecommendation(a: Analysis, filter: SkillFilter) {
       .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
       .then(({ ok, body }) => {
         if (!ok || !body.recommendation) throw new Error("no recommendation");
+        if (version !== dataVersion()) return; // another student's data by now
         const next = {
           ...readRecommendations(),
           [filter]: {
