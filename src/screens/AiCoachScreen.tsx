@@ -4,6 +4,7 @@ import { Sparkles, Send, MessageCircle, AlertCircle, Volume2, VolumeX, Mic, Squa
 import GameKeyboard, { CaseMode } from '../components/GameKeyboard';
 import AiSpeakingSession from '../components/AiSpeakingSession';
 import { apiFetch } from '../lib/api';
+import { chatPlain, chatSpans } from '../lib/chatText';
 import { getSpeechRecognition, speechSupported } from '../lib/speech';
 
 // Beside the space bar: , ' on the left, . ? on the right.
@@ -111,7 +112,7 @@ export default function AiCoachScreen({ isAiConfigured }: AiCoachScreenProps) {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || 'AI LEX is unavailable.');
       setMessages(prev => [...prev, { role: 'assistant', content: data.reply }]);
-      if (speakReply || voiceModeRef.current) speak(data.reply);
+      if (speakReply || voiceModeRef.current) speak(chatPlain(data.reply));
     } catch (err: any) {
       setError(err.message || 'Something went wrong.');
     } finally {
@@ -361,10 +362,18 @@ export default function AiCoachScreen({ isAiConfigured }: AiCoachScreenProps) {
                   : 'bg-white/[0.03] border border-white/[0.06] text-white/85 font-light rounded-bl-md'
               }`}
             >
-              <p className="whitespace-pre-wrap">{m.content}</p>
+              <p className="whitespace-pre-wrap">
+                {m.role === 'user'
+                  ? m.content
+                  : chatSpans(m.content).map((s, j) => (
+                      <span key={j} className={`${s.bold ? 'font-semibold text-white' : ''} ${s.italic ? 'italic' : ''}`}>
+                        {s.text}
+                      </span>
+                    ))}
+              </p>
               {m.role === 'assistant' && i > 0 && ttsSupported && (
                 <button
-                  onClick={() => (speaking ? stopSpeaking() : speak(m.content))}
+                  onClick={() => (speaking ? stopSpeaking() : speak(chatPlain(m.content)))}
                   className="mt-2 text-white/30 hover:text-[#e3b553] transition-colors cursor-pointer"
                   aria-label="Sesli oku"
                 >

@@ -9,6 +9,12 @@ import { handleAuthDeepLink } from './auth';
 
 export async function bootNative() {
   if (!isNative) return;
+  // iPhone zooms the page in when a text field smaller than 16px gets the focus, and never
+  // zooms back: every screen after it is cut off at the edges. Pinning the scale prevents it.
+  if (platform === 'ios') {
+    const viewport = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
+    if (viewport && !viewport.content.includes('maximum-scale')) viewport.content += ', maximum-scale=1.0';
+  }
   try {
     await StatusBar.setStyle({ style: Style.Dark });
     if (platform === 'android') await StatusBar.setBackgroundColor({ color: '#050505' });

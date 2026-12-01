@@ -158,7 +158,8 @@ app.post("/api/chat", guard({ feature: 'chat', premium: true, perMinute: 20, per
       "give example sentences, and hold simple conversations to build fluency. " +
       "Keep replies concise (2-5 sentences). When the student writes in Turkish, you may briefly answer in " +
       "Turkish but always steer them back to practicing English. When you correct an error, show the corrected " +
-      "sentence clearly. Be positive and motivating.";
+      "sentence clearly. Be positive and motivating. Write plain text only: no Markdown, no asterisks; put " +
+      "words you mention in quotation marks.";
 
     // Gemini expects a `contents` array with role 'user' | 'model'.
     const contents = history.map((m) => ({
