@@ -1,0 +1,376 @@
+import type { Express, NextFunction, Request, Response } from "express";
+import { createClient, type User } from "@supabase/supabase-js";
+import { admin, callerOf, clientIp } from "./authGuard";
+import { recentTickets } from "./supportApi";
+
+/* THE TEAM'S PANEL: /admin
+
+   One read-only page for the team: who signed up, who is Premium (App Store / Google
+   Play), and the Help & Support messages - split by Apple and Google.
+
+   Who may open it: the addresses in ADMIN_EMAILS (comma separated, Render environment).
+   They sign in with their Lexistencehub account (e-mail + password); the server checks
+   the password with Supabase and the address against the list. The service key never
+   leaves the server, and the panel cannot change anything. */
+
+const adminEmails = () =>
+  (process.env.ADMIN_EMAILS || "")
+    .split(",")
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+const signInKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+
+/* A few sign-in attempts per minute per address: the password is checked by Supabase,
+   this only slows down guessing. */
+const attempts = new Map<string, number[]>();
+function tooMany(ip: string): boolean {
+  const now = Date.now();
+  const list = (attempts.get(ip) ?? []).filter(t => now - t < 60_000);
+  list.push(now);
+  attempts.set(ip, list);
+  if (attempts.size > 5000) attempts.clear();
+  return list.length > 8;
+}
+
+type Platform = "ios" | "android" | "web" | null;
+
+function platformOfUser(u: User): { platform: Platform; guessed: boolean } {
+  const recorded = (u.user_metadata as { platform?: string } | undefined)?.platform;
+  if (recorded === "ios" || recorded === "android" || recorded === "web") return { platform: recorded, guessed: false };
+  // Sign in with Apple is offered only in the iPhone app.
+  const providers: string[] = (u.app_metadata as { providers?: string[] } | undefined)?.providers ?? [];
+  if (providers.includes("apple")) return { platform: "ios", guessed: true };
+  return { platform: null, guessed: false };
+}
+
+function platformOfAgent(agent: string | undefined): Platform {
+  if (!agent) return null;
+  if (/iPhone|iPad|iPod/i.test(agent)) return "ios";
+  if (/Android/i.test(agent)) return "android";
+  return "web";
+}
+
+async function allUsers(): Promise<User[]> {
+  const users: User[] = [];
+  for (let page = 1; page <= 50; page++) {
+    const { data, error } = await admin!.auth.admin.listUsers({ page, perPage: 1000 });
+    if (error) throw new Error(error.message);
+    users.push(...data.users);
+    if (data.users.length < 1000) break;
+  }
+  return users;
+}
+
+async function onlyTeam(req: Request, res: Response, next: NextFunction) {
+  if (!admin) return res.status(503).json({ message: "Supabase bu sunucuda ayarlı değil." });
+  const caller = await callerOf(req);
+  if (!caller) return res.status(401).json({ message: "Lütfen giriş yap." });
+  if (!caller.email || !adminEmails().includes(caller.email.toLowerCase())) {
+    return res.status(403).json({ message: "Bu hesabın panele erişimi yok." });
+  }
+  next();
+}
+
+export function registerAdminPanel(app: Express) {
+  app.get("/admin", (_req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    res.type("html").send(PAGE);
+  });
+
+  app.post("/api/admin/login", async (req: Request, res: Response) => {
+    if (!supabaseUrl || !signInKey) return res.status(503).json({ message: "Supabase bu sunucuda ayarlı değil." });
+    if (tooMany(clientIp(req))) return res.status(429).json({ message: "Çok fazla deneme. Bir dakika bekle." });
+    const email = String(req.body?.email ?? "").trim().toLowerCase();
+    const password = String(req.body?.password ?? "");
+    if (!email || !password || email.length > 120 || password.length > 200) {
+      return res.status(400).json({ message: "E-posta ve şifreni yaz." });
+    }
+    // A client of its own for each sign-in, so no session is ever kept on the server.
+    const client = createClient(supabaseUrl, signInKey, { auth: { persistSession: false, autoRefreshToken: false } });
+    const { data, error } = await client.auth.signInWithPassword({ email, password });
+    if (error || !data.session) return res.status(401).json({ message: "E-posta veya şifre yanlış." });
+    if (!adminEmails().includes(email)) {
+      void client.auth.signOut();
+      return res.status(403).json({ message: "Bu hesabın panele erişimi yok." });
+    }
+    res.json({ token: data.session.access_token, expiresAt: data.session.expires_at, email });
+  });
+
+  app.get("/api/admin/overview", onlyTeam, async (_req: Request, res: Response) => {
+    try {
+      const [users, ents, support] = await Promise.all([
+        allUsers(),
+        admin!.from("entitlements").select("user_id,plan,expires_at,source,updated_at"),
+        admin!.from("support_messages").select("ref,topic,email,message,context,created_at").order("created_at", { ascending: false }).limit(200),
+      ]);
+      if (ents.error) throw new Error(ents.error.message);
+
+      const emailOf = new Map(users.map(u => [u.id, u.email ?? ""]));
+      const now = Date.now();
+
+      const people = users.map(u => {
+        const { platform, guessed } = platformOfUser(u);
+        const providers: string[] = (u.app_metadata as { providers?: string[] } | undefined)?.providers ?? [];
+        return {
+          email: u.email ?? "",
+          createdAt: u.created_at,
+          lastSignInAt: u.last_sign_in_at ?? null,
+          confirmed: Boolean(u.email_confirmed_at),
+          method: providers.join(", ") || "email",
+          platform,
+          guessed,
+        };
+      });
+
+      const premium = (ents.data ?? [])
+        .filter(e => e.plan === "premium")
+        .map(e => ({
+          email: emailOf.get(e.user_id) ?? "(deleted)",
+          source: e.source as string,
+          platform: (e.source === "app_store" ? "ios" : e.source === "play_store" ? "android" : null) as Platform,
+          expiresAt: e.expires_at as string | null,
+          active: !e.expires_at || new Date(e.expires_at).getTime() > now,
+          updatedAt: e.updated_at as string,
+        }));
+
+      // Messages: the table, plus any still only in this server's memory.
+      const stored = (support.data ?? []).map(m => ({
+        ref: m.ref as string,
+        topic: m.topic as string,
+        email: m.email as string,
+        message: m.message as string,
+        at: m.created_at as string,
+        platform: platformOfAgent((m.context as Record<string, string> | null)?.device),
+        context: (m.context ?? {}) as Record<string, string>,
+      }));
+      const known = new Set(stored.map(m => m.ref));
+      const memory = recentTickets()
+        .filter(t => !known.has(t.ref))
+        .map(t => ({
+          ref: t.ref,
+          topic: t.topic,
+          email: t.email,
+          message: t.message,
+          at: new Date(t.at).toISOString(),
+          platform: platformOfAgent(t.context.device),
+          context: t.context,
+        }));
+      const messages = [...stored, ...memory].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 200);
+
+      res.json({ generatedAt: new Date().toISOString(), people, premium, messages });
+    } catch (err: any) {
+      console.error("Admin overview error:", err?.message || err);
+      res.status(500).json({ message: "Veriler yüklenemedi." });
+    }
+  });
+}
+
+/* ---------------------------------------------------------------------------------- */
+
+const PAGE = `<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#050505">
+<title>Panel · Lexistencehub</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+  :root { color-scheme: dark; --gold: #F5B82E; --line: #262626; --card: #0B0B0B; --muted: #A5A5A5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #050505; color: #fff; font: 14px/1.5 Inter, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 18px 64px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+  .brand { font: 600 26px/1 "Cormorant Garamond", Georgia, serif; letter-spacing: .01em; }
+  .brand b { color: var(--gold); font-weight: 600; }
+  .brand small { font: 500 12px Inter, sans-serif; color: var(--muted); margin-left: 10px; letter-spacing: .08em; text-transform: uppercase; }
+  .right { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+  button { font: inherit; cursor: pointer; border-radius: 12px; }
+  .ghost { background: transparent; color: #fff; border: 1px solid var(--line); padding: 8px 14px; }
+  .ghost:hover { border-color: var(--gold); }
+  .gold { background: var(--gold); color: #0B0B0B; border: 0; padding: 12px 18px; font-weight: 600; width: 100%; }
+  .tabs { display: inline-flex; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 4px; margin: 22px 0 18px; }
+  .tabs button { background: transparent; border: 0; color: var(--muted); padding: 8px 18px; border-radius: 10px; font-weight: 500; }
+  .tabs button.on { background: var(--gold); color: #0B0B0B; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; }
+  .stat .n { font: 600 34px/1.1 "Cormorant Garamond", Georgia, serif; color: var(--gold); }
+  .stat .l { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .stat .s { color: #6F6F6F; font-size: 11px; margin-top: 2px; }
+  section { margin-top: 30px; }
+  h2 { font: 600 22px "Cormorant Garamond", Georgia, serif; margin: 0 0 10px; display: flex; align-items: baseline; gap: 10px; }
+  h2 span { font: 400 12px Inter, sans-serif; color: var(--muted); }
+  .box { background: var(--card); border: 1px solid var(--line); border-radius: 18px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #171717; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  tr:last-child td { border-bottom: 0; }
+  td.wrapok { white-space: normal; min-width: 260px; }
+  .mono { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 12px; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.ios { color: #fff; border-color: #3a3a3a; }
+  .tag.android { color: #9BE29B; border-color: #2c4a2c; }
+  .tag.accent { color: var(--gold); border-color: #5a4512; }
+  .tag.off { color: #E57373; border-color: #4a2525; }
+  .muted { color: var(--muted); }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 90px; padding: 14px; }
+  .chart div { flex: 1; background: var(--gold); opacity: .85; border-radius: 3px 3px 0 0; min-height: 2px; position: relative; }
+  .chart div:hover { opacity: 1; }
+  .more { display: block; margin: 10px auto 0; }
+  .login { max-width: 380px; margin: 12vh auto 0; background: var(--card); border: 1px solid var(--line); border-radius: 24px; padding: 28px; }
+  .login h1 { font: 600 30px "Cormorant Garamond", Georgia, serif; margin: 0 0 4px; }
+  .login label { display: block; color: var(--muted); font-size: 12px; margin: 16px 0 6px; }
+  .login input { width: 100%; background: #101010; color: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 11px 14px; font: inherit; }
+  .login input:focus { outline: none; border-color: var(--gold); }
+  .login .gold { margin-top: 20px; }
+  .err { color: #E57373; font-size: 13px; min-height: 18px; margin-top: 12px; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="login" class="login hidden">
+  <h1>Lexistence<span style="color:var(--gold)">hub</span></h1>
+  <div class="muted">Yönetim paneli</div>
+  <form id="form">
+    <label for="email">E-posta</label>
+    <input id="email" type="email" autocomplete="username" required>
+    <label for="password">Şifre</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="gold" type="submit" id="go">Giriş yap</button>
+    <div class="err" id="err"></div>
+  </form>
+</div>
+
+<div id="app" class="wrap hidden">
+  <header>
+    <div class="brand">Lexistence<b>hub</b><small>Panel</small></div>
+    <div class="right"><span id="who"></span><span id="when"></span>
+      <button class="ghost" id="reload">Yenile</button><button class="ghost" id="out">Çıkış</button></div>
+  </header>
+  <div class="tabs" id="tabs">
+    <button data-p="all" class="on">Tümü</button><button data-p="ios">Apple</button><button data-p="android">Google</button>
+  </div>
+  <div class="stats" id="stats"></div>
+  <section><h2>Son 30 gün kayıt <span id="chartNote"></span></h2><div class="box"><div class="chart" id="chart"></div></div></section>
+  <section><h2>Premium üyeler <span id="premNote"></span></h2><div class="box"><table id="prem"></table></div></section>
+  <section><h2>Son kaydolanlar <span id="peopleNote"></span></h2><div class="box"><table id="people"></table></div>
+    <button class="ghost more" id="morePeople">Daha fazla göster</button></section>
+  <section><h2>Destek mesajları <span id="msgNote"></span></h2><div class="box"><table id="msgs"></table></div></section>
+  <p class="muted" style="margin-top:28px;font-size:12px">Mağaza yorumları ve puanlar: Google Play Console → Puanlar ve yorumlar · App Store Connect → Ratings and Reviews.
+  Kaydolanlarda cihaz bilgisi yeni uygulama sürümüyle tutulmaya başlar; daha önceki hesaplarda "?" görünür (Apple ile girenler iPhone sayılır, "tahmini").</p>
+</div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const KEY = 'lex_admin_session';
+  let data = null, tab = 'all', peopleShown = 50;
+
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmt = iso => iso ? new Date(iso).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+  const day = iso => iso ? new Date(iso).toLocaleDateString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '—';
+  const plat = (p, guessed) => p === 'ios' ? '<span class="tag ios">Apple' + (guessed ? ' · tahmini' : '') + '</span>'
+    : p === 'android' ? '<span class="tag android">Google</span>' : p === 'web' ? '<span class="tag">Web</span>' : '<span class="tag">?</span>';
+  const pick = list => tab === 'all' ? list : list.filter(x => x.platform === tab);
+
+  function session() { try { const s = JSON.parse(sessionStorage.getItem(KEY) || 'null'); return s && s.expiresAt * 1000 > Date.now() + 30000 ? s : null; } catch { return null; } }
+  function show(which) { $('login').classList.toggle('hidden', which !== 'login'); $('app').classList.toggle('hidden', which !== 'app'); }
+
+  async function load() {
+    const s = session();
+    if (!s) return show('login');
+    $('when').textContent = 'Yükleniyor…';
+    const r = await fetch('/api/admin/overview', { headers: { Authorization: 'Bearer ' + s.token } });
+    const body = await r.json().catch(() => ({}));
+    if (r.status === 401 || r.status === 403) { sessionStorage.removeItem(KEY); $('err').textContent = body.message || ''; return show('login'); }
+    if (!r.ok) { $('when').textContent = body.message || 'Hata'; return; }
+    data = body;
+    $('who').textContent = s.email;
+    $('when').textContent = 'Güncellendi: ' + fmt(body.generatedAt);
+    show('app');
+    render();
+  }
+
+  function render() {
+    if (!data) return;
+    const now = Date.now(), D = 86400000;
+    const people = pick(data.people).slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const prem = pick(data.premium).slice().sort((a, b) => (b.active - a.active) || b.updatedAt.localeCompare(a.updatedAt));
+    const msgs = pick(data.messages);
+    const since = days => people.filter(p => now - new Date(p.createdAt).getTime() < days * D).length;
+    const activePrem = prem.filter(p => p.active);
+    const unknown = tab === 'all' ? data.people.filter(p => !p.platform).length : 0;
+
+    $('stats').innerHTML = [
+      [people.length, 'Toplam hesap', tab === 'all' && unknown ? unknown + ' hesabın cihazı bilinmiyor' : ''],
+      [since(1), 'Son 24 saat', ''],
+      [since(7), 'Son 7 gün', ''],
+      [since(30), 'Son 30 gün', ''],
+      [activePrem.length, 'Aktif Premium', tab === 'all' ? 'Apple ' + activePrem.filter(p => p.platform === 'ios').length + ' · Google ' + activePrem.filter(p => p.platform === 'android').length + ' · elle ' + activePrem.filter(p => !p.platform).length : ''],
+      [msgs.length, 'Destek mesajı', ''],
+    ].map(([n, l, s]) => '<div class="stat"><div class="n">' + n + '</div><div class="l">' + l + '</div>' + (s ? '<div class="s">' + esc(s) + '</div>' : '') + '</div>').join('');
+
+    // Sign-ups per day, last 30 days
+    const counts = Array.from({ length: 30 }, (_, i) => {
+      const d = new Date(now - (29 - i) * D); const k = d.toISOString().slice(0, 10);
+      return { k, n: people.filter(p => p.createdAt.slice(0, 10) === k).length };
+    });
+    const max = Math.max(1, ...counts.map(c => c.n));
+    $('chart').innerHTML = counts.map(c => '<div style="height:' + Math.max(2, (c.n / max) * 100) + '%" title="' + day(c.k) + ': ' + c.n + ' kayıt"></div>').join('');
+    $('chartNote').textContent = 'en yüksek: ' + max + ' / gün';
+
+    $('premNote').textContent = activePrem.length + ' aktif, ' + (prem.length - activePrem.length) + ' süresi bitmiş';
+    $('prem').innerHTML = '<tr><th>E-posta</th><th>Mağaza</th><th>Durum</th><th>Bitiş</th><th>Son değişiklik</th></tr>' +
+      (prem.length ? prem.map(p => '<tr><td>' + esc(p.email) + '</td><td>' + (p.platform ? plat(p.platform) : '<span class="tag accent">Elle verildi</span>') + '</td><td>' +
+        (p.active ? '<span class="tag accent">Aktif</span>' : '<span class="tag off">Bitti</span>') + '</td><td>' + (p.expiresAt ? day(p.expiresAt) : 'süresiz') + '</td><td class="muted">' + fmt(p.updatedAt) + '</td></tr>').join('')
+        : '<tr><td colspan="5" class="muted">Kayıt yok</td></tr>');
+
+    $('peopleNote').textContent = people.length + ' hesap';
+    $('people').innerHTML = '<tr><th>E-posta</th><th>Cihaz</th><th>Giriş yöntemi</th><th>Kayıt</th><th>Son giriş</th><th>E-posta onayı</th></tr>' +
+      (people.length ? people.slice(0, peopleShown).map(p => '<tr><td>' + esc(p.email) + '</td><td>' + plat(p.platform, p.guessed) + '</td><td class="muted">' + esc(p.method) +
+        '</td><td>' + fmt(p.createdAt) + '</td><td class="muted">' + fmt(p.lastSignInAt) + '</td><td>' + (p.confirmed ? '✓' : '<span class="muted">bekliyor</span>') + '</td></tr>').join('')
+        : '<tr><td colspan="6" class="muted">Kayıt yok</td></tr>');
+    $('morePeople').classList.toggle('hidden', people.length <= peopleShown);
+
+    $('msgNote').textContent = msgs.length + ' mesaj';
+    $('msgs').innerHTML = '<tr><th>Tarih</th><th>Konu</th><th>Cihaz</th><th>E-posta</th><th>Mesaj</th></tr>' +
+      (msgs.length ? msgs.map(m => '<tr><td class="muted">' + fmt(m.at) + '</td><td>' + esc(m.topic) + '<div class="mono muted">' + esc(m.ref) + '</div></td><td>' + plat(m.platform) +
+        '</td><td><a style="color:var(--gold)" href="mailto:' + esc(m.email) + '?subject=' + encodeURIComponent('[' + m.ref + '] Lexistencehub') + '">' + esc(m.email) + '</a></td><td class="wrapok">' + esc(m.message) +
+        '<details><summary>Ayrıntılar</summary><div class="mono muted">' + Object.entries(m.context || {}).map(([k, v]) => esc(k) + ': ' + esc(v)).join('<br>') + '</div></details></td></tr>').join('')
+        : '<tr><td colspan="5" class="muted">Mesaj yok</td></tr>');
+  }
+
+  $('form').addEventListener('submit', async e => {
+    e.preventDefault();
+    $('err').textContent = ''; $('go').disabled = true; $('go').textContent = 'Giriş yapılıyor…';
+    try {
+      const r = await fetch('/api/admin/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: $('email').value, password: $('password').value }) });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.message || 'Giriş yapılamadı');
+      sessionStorage.setItem(KEY, JSON.stringify(body));
+      $('password').value = '';
+      await load();
+    } catch (err) { $('err').textContent = err.message; }
+    finally { $('go').disabled = false; $('go').textContent = 'Giriş yap'; }
+  });
+  $('tabs').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    tab = b.dataset.p; peopleShown = 50;
+    [...$('tabs').children].forEach(x => x.classList.toggle('on', x === b));
+    render();
+  });
+  $('morePeople').addEventListener('click', () => { peopleShown += 100; render(); });
+  $('reload').addEventListener('click', load);
+  $('out').addEventListener('click', () => { sessionStorage.removeItem(KEY); data = null; show('login'); });
+  load();
+})();
+</script>
+</body>
+</html>`;

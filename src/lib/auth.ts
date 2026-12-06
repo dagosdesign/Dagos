@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { Browser } from '@capacitor/browser';
 import { supabase } from './supabase';
-import { isNative } from './runtime';
+import { isNative, platform } from './runtime';
 import { forgetAccountData, syncAfterSignIn, syncBeforeSignOut, type MergeChoice } from './cloudSync';
 import { getUserProfile, updateUserProfile, usernameFrom } from './userProfile';
 import { bootNotifications } from './notifications';
@@ -72,11 +72,24 @@ function adoptAccountName(session: Session | null) {
   if (name && getUserProfile().name === 'Student') updateUserProfile({ name, username: usernameFrom(name) });
 }
 
+/* The team panel shows on which device an account is used (iPhone / Android / web):
+   noted once on the account, the first time it is signed in on this app version. */
+let platformNoted = false;
+function notePlatform(session: Session | null) {
+  if (!supabase || !session || platformNoted) return;
+  if ((session.user.user_metadata as { platform?: string } | undefined)?.platform) return;
+  platformNoted = true;
+  void supabase.auth.updateUser({ data: { platform } }).catch(() => {
+    platformNoted = false;
+  });
+}
+
 if (supabase) {
   supabase.auth.getSession().then(({ data }) => {
     set({ ready: true, session: data.session, email: data.session?.user.email ?? null });
     if (data.session) {
       adoptAccountName(data.session);
+      notePlatform(data.session);
       void loadPlan(data.session.user.id);
     }
   });
@@ -84,8 +97,12 @@ if (supabase) {
     set({ session, email: session?.user.email ?? null, ...(event === 'PASSWORD_RECOVERY' ? { recovery: true } : {}) });
     if (session) {
       adoptAccountName(session);
+      notePlatform(session);
       void loadPlan(session.user.id);
-    } else set({ plan: 'free', planExpiresAt: null });
+    } else {
+      platformNoted = false; // the next account on this device is noted too
+      set({ plan: 'free', planExpiresAt: null });
+    }
   });
 }
 

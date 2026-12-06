@@ -3,7 +3,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { mailReady, sendMail } from "./mailer";
-import { clientIp } from "./authGuard";
+import { admin, callerOf, clientIp } from "./authGuard";
 
 /* HELP & SUPPORT: a student's message to the Lexistencehub team.
 
@@ -33,6 +33,9 @@ try {
 } catch {
   tickets = [];
 }
+/** The newest messages kept by this server (the team panel shows them). */
+export const recentTickets = (): readonly Ticket[] => tickets.slice(-200);
+
 const recent = new Map<string, number[]>();
 
 function limited(key: string): boolean {
@@ -95,12 +98,29 @@ export function registerSupportRoutes(app: Express) {
     }
 
     tickets.push(ticket);
+    // Kept in Supabase as well: the file on the server does not survive a new deploy.
+    let inTable = false;
+    if (admin) {
+      const caller = await callerOf(req).catch(() => null);
+      const { error } = await admin.from("support_messages").insert({
+        ref: ticket.ref,
+        user_id: caller?.userId ?? null,
+        topic: ticket.topic,
+        email: ticket.email,
+        message: ticket.message,
+        context: ticket.context,
+        emailed: ticket.emailed,
+        created_at: new Date(ticket.at).toISOString(),
+      });
+      if (error) console.error("Support table error:", error.message);
+      else inTable = true;
+    }
     try {
       fs.mkdirSync(path.dirname(FILE), { recursive: true });
       fs.writeFileSync(FILE, JSON.stringify(tickets.slice(-5000), null, 1));
     } catch (err: any) {
       console.error("Support store error:", err?.message || err);
-      if (!ticket.emailed) return res.status(500).json({ message: "Your message could not be sent. Please try again." });
+      if (!ticket.emailed && !inTable) return res.status(500).json({ message: "Your message could not be sent. Please try again." });
     }
     console.log(`[support] ${ticket.ref} ${ticket.topic} from ${mail}${ticket.emailed ? " (e-mailed)" : " (stored only)"}`);
     res.json({ ref: ticket.ref });

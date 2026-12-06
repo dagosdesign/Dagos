@@ -9,6 +9,7 @@ import { registerSupportRoutes } from "./supportApi";
 import { accountsEnabled, guard, registerAccountDeletion } from "./authGuard";
 import { registerPublicPages } from "./publicPages";
 import { registerBillingRoutes } from "./billing";
+import { registerAdminPanel } from "./adminPanel";
 
 dotenv.config();
 
@@ -47,6 +48,7 @@ registerSupportRoutes(app);
 registerAccountDeletion(app);
 // Premium purchases: the RevenueCat webhook and the app's sync after a purchase.
 registerBillingRoutes(app);
+registerAdminPanel(app);
 
 // Lazy-loaded Gemini client
 let aiClient: GoogleGenAI | null = null;

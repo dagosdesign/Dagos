@@ -91,3 +91,9 @@ Güvenlik incelemesi ve düzeltmeler:
 - Sonra: imzalı AAB (Build → Generate Signed App Bundle). Keystore proje dışında saklanmalı ve yedeklenmeli. Her yüklemede `android/app/build.gradle` → `versionCode` artır.
 - Paralel: Google Play Console hesabı, 12 kişilik 14 günlük kapalı test, Supabase Redirect URLs'e `app.lexistencehub://auth/callback`.
 - Proje yolunda boşluk/parantez var (`E:\1-HUAWEI LAPTOP (D)\...`); garip Gradle hatası çıkarsa kısa bir yola (örn. `C:\dev\lexist`) kopyalanabilir.
+
+## Yönetim paneli (Ara 2026)
+- `/admin` (`adminPanel.ts`): salt okunur; kayıtlar, Premium (Apple/Google/elle), destek mesajları; Tümü/Apple/Google sekmeleri.
+- Giriş: Lexistencehub hesabı e-posta + şifre; sadece Render env `ADMIN_EMAILS` (virgülle) listesindekiler. Service anahtarı sunucuda kalır.
+- Cihaz bilgisi: uygulama girişte `user_metadata.platform` yazar (`auth.ts` → `notePlatform`); eski hesaplarda "?" (Apple girişi = iPhone, tahmini).
+- Destek mesajları artık `support_messages` tablosuna da yazılıyor (Render'daki `data/support.json` deploy'da siliniyordu).
