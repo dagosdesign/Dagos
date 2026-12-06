@@ -262,8 +262,6 @@ const PAGE = `<!doctype html>
   <section><h2>Son kaydolanlar <span id="peopleNote"></span></h2><div class="box"><table id="people"></table></div>
     <button class="ghost more" id="morePeople">Daha fazla göster</button></section>
   <section><h2>Destek mesajları <span id="msgNote"></span></h2><div class="box"><table id="msgs"></table></div></section>
-  <p class="muted" style="margin-top:28px;font-size:12px">Mağaza yorumları ve puanlar: Google Play Console → Puanlar ve yorumlar · App Store Connect → Ratings and Reviews.
-  Kaydolanlarda cihaz bilgisi yeni uygulama sürümüyle tutulmaya başlar; daha önceki hesaplarda "?" görünür (Apple ile girenler iPhone sayılır, "tahmini").</p>
 </div>
 
 <script>
