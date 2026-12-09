@@ -19,3 +19,43 @@ if (fs.existsSync(file)) {
     console.log('patch-native-deps: apple-sign-in now uses capacitor-swift-pm 8');
   }
 }
+
+// The plugin starts Apple's sheet without telling it which window to appear over
+// (no presentationContextProvider), from a background thread. An iPhone finds the
+// window anyway; an iPad does not, and the sheet fails at once ("Apple sign-in could
+// not be completed" - App Review, iPad Air, Dec 2026). The sheet is started on the
+// main thread and anchored to the app's window.
+const swift = 'node_modules/@capacitor-community/apple-sign-in/ios/Sources/SignInWithApple/Plugin.swift';
+if (fs.existsSync(swift)) {
+  let src = fs.readFileSync(swift, 'utf8');
+  if (!src.includes('ASAuthorizationControllerPresentationContextProviding')) {
+    const before = src;
+    src = src.replace(
+      /        let authorizationController = ASAuthorizationController\(authorizationRequests: \[request\]\)\n        authorizationController\.delegate = self\n        authorizationController\.performRequests\(\)/,
+      `        DispatchQueue.main.async {
+            let authorizationController = ASAuthorizationController(authorizationRequests: [request])
+            authorizationController.delegate = self
+            authorizationController.presentationContextProvider = self
+            authorizationController.performRequests()
+        }`
+    );
+    src = src.replace('import AuthenticationServices\n', 'import AuthenticationServices\nimport UIKit\n');
+    src += `
+extension SignInWithApple: ASAuthorizationControllerPresentationContextProviding {
+    public func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        if let window = self.bridge?.webView?.window { return window }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let window = scenes.flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) { return window }
+        return ASPresentationAnchor()
+    }
+}
+`;
+    if (src.includes('presentationContextProvider = self') && before !== src) {
+      fs.writeFileSync(swift, src);
+      console.log('patch-native-deps: apple-sign-in anchors its sheet to the app window (iPad)');
+    } else {
+      console.error('patch-native-deps: apple-sign-in Plugin.swift has changed; iPad fix NOT applied');
+      process.exitCode = 1;
+    }
+  }
+}
