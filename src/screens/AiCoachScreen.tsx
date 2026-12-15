@@ -270,6 +270,7 @@ export default function AiCoachScreen({ isAiConfigured }: AiCoachScreenProps) {
     const SR = getSpeechRecognition();
     if (!SR || loading) return;
     stopSpeaking(); // don't let the coach talk over the user
+    setError(null);
 
     const rec = new SR();
     rec.lang = 'en-US';
@@ -282,7 +283,19 @@ export default function AiCoachScreen({ isAiConfigured }: AiCoachScreenProps) {
       finalTranscriptRef.current = transcript;
       setInput(transcript);
     };
-    rec.onerror = () => setListening(false);
+    // A tap on the mic always answers: a reason is shown when listening could not start.
+    rec.onerror = (e: any) => {
+      setListening(false);
+      const code = String(e?.error ?? '');
+      if (code === 'aborted') return;
+      setError(
+        code === 'not-allowed'
+          ? 'Microphone or speech recognition is turned off. Allow them in Settings > Lexistencehub, then tap the mic again.'
+          : code === 'no-speech'
+            ? "I didn't hear anything. Tap the mic and speak in English."
+            : 'Voice input is not available right now. You can type your message instead.'
+      );
+    };
     rec.onend = () => {
       setListening(false);
       const t = finalTranscriptRef.current.trim();

@@ -37,6 +37,7 @@ class NativeRecognition implements RecognitionLike {
   onend: (() => void) | null = null;
 
   private active = false;
+  private quiet = false; // an error was already reported, or the session was aborted
   private matches: string[] = [];
   private timer: number | undefined;
   private handles: PluginListenerHandle[] = [];
@@ -55,6 +56,7 @@ class NativeRecognition implements RecognitionLike {
   async start() {
     if (this.active) return;
     this.active = true;
+    this.quiet = false;
     this.matches = [];
     try {
       const { available } = await Native.available();
@@ -75,7 +77,8 @@ class NativeRecognition implements RecognitionLike {
       await Native.start({ language: this.lang, maxResults: Math.max(1, this.maxAlternatives), partialResults: true, popup: false });
       this.arm(NO_SPEECH_MS);
     } catch (err: any) {
-      this.onerror?.({ error: err?.code || 'aborted' });
+      this.quiet = true;
+      this.onerror?.({ error: err?.code || 'unavailable' });
       this.finish();
     }
   }
@@ -87,7 +90,7 @@ class NativeRecognition implements RecognitionLike {
     for (const h of this.handles) void h.remove();
     this.handles = [];
     if (this.matches.length) this.onresult?.(this.event(this.matches, true));
-    else this.onerror?.({ error: 'no-speech' });
+    else if (!this.quiet) this.onerror?.({ error: 'no-speech' });
     this.onend?.();
   }
 
@@ -97,6 +100,7 @@ class NativeRecognition implements RecognitionLike {
   }
 
   abort() {
+    this.quiet = true;
     this.matches = [];
     void Native.stop().catch(() => {});
     this.finish();
