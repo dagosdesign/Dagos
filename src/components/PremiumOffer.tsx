@@ -41,7 +41,7 @@ export default function PremiumOffer({
     let live = true;
     loadOffer()
       .then(o => live && setOffer(o))
-      .catch(err => live && setMessage({ text: err instanceof BillingError ? err.message : 'Premium could not be loaded.', tone: 'error' }));
+      .catch(err => live && setMessage({ text: err instanceof BillingError ? err.message : 'Could not reach the store just now. Tap Upgrade to Premium to try again.', tone: 'info' }));
     return () => {
       live = false;
     };
@@ -56,8 +56,13 @@ export default function PremiumOffer({
     setMessage(null);
     try {
       if (kind === 'buy') {
-        if (!offer) throw new BillingError('no_offer', 'Premium is not available in the store right now. Please try again later.');
-        await buyPremium(offer);
+        // The price may not have loaded yet (slow network): load it now, then buy.
+        let current = offer;
+        if (!current) {
+          current = await loadOffer();
+          setOffer(current);
+        }
+        await buyPremium(current);
         onActivated?.();
       } else if (await restorePremium()) {
         onActivated?.();
@@ -122,8 +127,8 @@ export default function PremiumOffer({
         </>
       ) : (
         <>
-          <GoldButton onClick={() => void run('buy')} disabled={busy !== null || !offer}>
-            {busy === 'buy' ? 'Processing…' : !offer && !message ? 'Loading…' : 'Upgrade to Premium'}
+          <GoldButton onClick={() => void run('buy')} disabled={busy !== null}>
+            {busy === 'buy' ? 'Processing…' : 'Upgrade to Premium'}
           </GoldButton>
           <GhostButton onClick={() => void run('restore')} disabled={busy !== null}>
             {busy === 'restore' ? 'Restoring…' : 'Restore Purchases'}

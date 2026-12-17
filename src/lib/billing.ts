@@ -1,4 +1,4 @@
-import { Purchases, type PurchasesPackage } from '@revenuecat/purchases-capacitor';
+import { Purchases, type PurchasesPackage, type PurchasesStoreProduct } from '@revenuecat/purchases-capacitor';
 import { Browser } from '@capacitor/browser';
 import { isNative, platform } from './runtime';
 import { getAuth, refreshPlan } from './auth';
@@ -22,20 +22,35 @@ const API_KEY = platform === 'android'
 export const billingAvailable = isNative && Boolean(API_KEY);
 
 let configuredFor: string | null = null;
+let setup: Promise<string> | null = null;
 
-/* RevenueCat, set up for the signed-in account (switching user if it changed). */
-async function ready(): Promise<string> {
+/* RevenueCat, set up for the signed-in account (switching user if it changed).
+   Calls made at the same moment share one setup, so configure never runs twice. */
+function ready(): Promise<string> {
   const userId = getAuth().session?.user.id;
-  if (!userId) throw new BillingError('sign_in', 'Please sign in to buy Premium, so it stays with your account.');
-  if (!billingAvailable) throw new BillingError('unavailable', 'Premium can be bought in the Lexistencehub app on Google Play or the App Store.');
-  if (configuredFor === null) {
-    await Purchases.configure({ apiKey: API_KEY!, appUserID: userId });
-  } else if (configuredFor !== userId) {
-    await Purchases.logIn({ appUserID: userId });
-  }
-  configuredFor = userId;
-  return userId;
+  if (!userId) return Promise.reject(new BillingError('sign_in', 'Please sign in to buy Premium, so it stays with your account.'));
+  if (!billingAvailable) return Promise.reject(new BillingError('unavailable', 'Premium can be bought in the Lexistencehub app on Google Play or the App Store.'));
+  const previous = setup ?? Promise.resolve('');
+  const next = previous
+    .catch(() => '')
+    .then(async () => {
+      if (configuredFor === null) {
+        await Purchases.configure({ apiKey: API_KEY!, appUserID: userId });
+        configuredFor = userId;
+      } else if (configuredFor !== userId) {
+        await Purchases.logIn({ appUserID: userId });
+        configuredFor = userId;
+      }
+      return userId;
+    });
+  setup = next;
+  return next;
 }
+
+/* The App Store product behind the Premium package (RevenueCat offering "default" -> $rc_annual). */
+const IOS_PRODUCT_ID = 'premium_yearly';
+
+const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 export class BillingError extends Error {
   constructor(public code: 'sign_in' | 'unavailable' | 'no_offer' | 'cancelled' | 'pending' | 'failed', message: string) {
@@ -44,20 +59,54 @@ export class BillingError extends Error {
 }
 
 export interface PremiumOffer {
-  pkg: PurchasesPackage;
+  pkg?: PurchasesPackage; // from the RevenueCat offering
+  product?: PurchasesStoreProduct; // straight from the store, when the offering could not be read
   price: string; // in the store's currency and format, e.g. "₺999,99"
   period: 'year' | 'month' | 'other';
 }
 
-/* The Premium package as the store sells it (the current offering in RevenueCat). */
-export async function loadOffer(): Promise<PremiumOffer> {
+async function readOffer(): Promise<PremiumOffer | null> {
   await ready();
-  const { current } = await Purchases.getOfferings();
-  const pkg = current?.annual ?? current?.monthly ?? current?.availablePackages[0];
-  if (!pkg) throw new BillingError('no_offer', 'Premium is not available in the store right now. Please try again later.');
-  const type = String(pkg.packageType);
-  const period = type === 'ANNUAL' ? 'year' : type === 'MONTHLY' ? 'month' : 'other';
-  return { pkg, price: pkg.product.priceString, period };
+  try {
+    const { current } = await Purchases.getOfferings();
+    const pkg = current?.annual ?? current?.monthly ?? current?.availablePackages[0];
+    if (pkg) {
+      const type = String(pkg.packageType);
+      const period = type === 'ANNUAL' ? 'year' : type === 'MONTHLY' ? 'month' : 'other';
+      return { pkg, price: pkg.product.priceString, period };
+    }
+  } catch (err) {
+    console.warn('[billing] offerings failed', err);
+  }
+  // RevenueCat could not give the offering: ask the App Store for the product itself.
+  if (platform !== 'ios') return null;
+  try {
+    const { products } = await Purchases.getProducts({ productIdentifiers: [IOS_PRODUCT_ID] });
+    const product = products[0];
+    if (!product) return null;
+    const p = product.subscriptionPeriod ?? '';
+    return { product, price: product.priceString, period: p === 'P1Y' ? 'year' : p === 'P1M' ? 'month' : 'year' };
+  } catch (err) {
+    console.warn('[billing] products failed', err);
+    return null;
+  }
+}
+
+/* The Premium package as the store sells it. A fresh install on a slow network can
+   miss it once, so it is asked for up to three times before giving up. */
+export async function loadOffer(): Promise<PremiumOffer> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await wait(1500 * attempt);
+    try {
+      const offer = await readOffer();
+      if (offer) return offer;
+    } catch (err) {
+      if (err instanceof BillingError && (err.code === 'sign_in' || err.code === 'unavailable')) throw err;
+      console.warn('[billing] setup failed', err);
+    }
+  }
+  const store = platform === 'ios' ? 'App Store' : 'Play Store';
+  throw new BillingError('no_offer', `Could not reach the ${store} just now. Check your connection and tap Upgrade to Premium to try again.`);
 }
 
 /* Asks the server to read the purchase from RevenueCat and write it to the account,
@@ -84,7 +133,9 @@ async function confirmWithServer(): Promise<boolean> {
 export async function buyPremium(offer: PremiumOffer): Promise<void> {
   await ready();
   try {
-    const { customerInfo } = await Purchases.purchasePackage({ aPackage: offer.pkg });
+    const { customerInfo } = offer.pkg
+      ? await Purchases.purchasePackage({ aPackage: offer.pkg })
+      : await Purchases.purchaseStoreProduct({ product: offer.product! });
     const bought = Object.keys(customerInfo.entitlements.active).length > 0;
     if (!bought) {
       // e.g. a card payment that the bank still has to approve
