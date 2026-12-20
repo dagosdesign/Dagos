@@ -26,6 +26,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Lexistencehub uses the camera only when you choose Take Photo, so you can add a profile picture.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Lexistencehub uses the microphone so you can answer by voice in games, talk to AI Lex and practise speaking with AI Speaking.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
