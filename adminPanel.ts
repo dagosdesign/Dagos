@@ -12,8 +12,8 @@ import { billingConfigured, readSubscriber, type RcSubscription } from "./billin
    of today: not when it was bought, whether it renews, or that it was a test purchase.
 
    Who may open it: the addresses in ADMIN_EMAILS (comma separated, Render environment).
-   They sign in with their Lexistencehub account (e-mail + password); the server checks
-   the password with Supabase and the address against the list. The service key never
+   They sign in with their Lexistencehub account, by Google or by e-mail + password; the
+   server checks the sign-in with Supabase and the address against the list. The service key never
    leaves the server, and the panel cannot change anything. */
 
 const adminEmails = () =>
@@ -199,6 +199,47 @@ export function registerAdminPanel(app: Express) {
     res.json({ token: data.session.access_token, expiresAt: data.session.expires_at, email });
   });
 
+  /* Google, in two steps (PKCE): the page keeps a random verifier and sends its hash here;
+     Google comes back to /admin with a code that is worth nothing without that verifier. */
+  app.get("/api/admin/google", (req: Request, res: Response) => {
+    const challenge = String(req.query.challenge ?? "");
+    if (!supabaseUrl || !/^[\w-]{43}$/.test(challenge)) return res.redirect("/admin?error=start");
+    const to = new URL("/auth/v1/authorize", supabaseUrl);
+    to.search = new URLSearchParams({
+      provider: "google",
+      redirect_to: `${req.protocol}://${req.get("host")}/admin`,
+      code_challenge: challenge,
+      code_challenge_method: "s256",
+      prompt: "select_account",
+    }).toString();
+    res.setHeader("Cache-Control", "no-store");
+    res.redirect(to.toString());
+  });
+
+  app.post("/api/admin/google", async (req: Request, res: Response) => {
+    if (!supabaseUrl || !signInKey) return res.status(503).json({ message: "Supabase bu sunucuda ayarlı değil." });
+    if (tooMany(clientIp(req))) return res.status(429).json({ message: "Çok fazla deneme. Bir dakika bekle." });
+    const code = String(req.body?.code ?? "");
+    const verifier = String(req.body?.verifier ?? "");
+    if (!code || !verifier || code.length > 200 || verifier.length > 200) return res.status(400).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
+    try {
+      const r = await fetch(new URL("/auth/v1/token?grant_type=pkce", supabaseUrl), {
+        method: "POST",
+        headers: { apikey: signInKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ auth_code: code, code_verifier: verifier }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const session = (await r.json().catch(() => ({}))) as { access_token?: string; expires_at?: number; expires_in?: number; user?: User };
+      const email = session.user?.email?.toLowerCase();
+      if (!r.ok || !session.access_token || !email) return res.status(401).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
+      if (!adminEmails().includes(email)) return res.status(403).json({ message: `${email} adresinin panele erişimi yok.` });
+      res.json({ token: session.access_token, expiresAt: session.expires_at ?? Math.floor(Date.now() / 1000) + (session.expires_in ?? 3600), email });
+    } catch (err: any) {
+      console.error("Admin Google sign-in error:", err?.message || err);
+      res.status(502).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
+    }
+  });
+
   app.get("/api/admin/overview", onlyTeam, async (_req: Request, res: Response) => {
     try {
       const [users, ents, support] = await Promise.all([
@@ -313,6 +354,11 @@ const PAGE = `<!doctype html>
   .tabs button.on { background: var(--gold); color: #0B0B0B; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
   .stat { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 16px 18px; }
+  button.stat { display: flex; flex-direction: column; align-items: flex-start; color: inherit; text-align: left; border-radius: 18px; }
+  button.stat:hover, button.stat:focus-visible { border-color: var(--gold); outline: none; }
+  button.stat.on { border-color: var(--gold); background: #14100A; }
+  .chip { background: #14100A; color: var(--gold); border: 1px solid #5a4512; border-radius: 999px; padding: 4px 12px; font: 500 12px Inter, sans-serif; margin: 0 0 10px; }
+  section { scroll-margin-top: 16px; }
   .stat .n { font: 600 34px/1.1 "Cormorant Garamond", Georgia, serif; color: var(--gold); }
   .stat .l { color: var(--muted); font-size: 12px; margin-top: 4px; }
   .stat .s { color: #6F6F6F; font-size: 11px; margin-top: 2px; }
@@ -347,6 +393,10 @@ const PAGE = `<!doctype html>
   .login input { width: 100%; background: #101010; color: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 11px 14px; font: inherit; }
   .login input:focus { outline: none; border-color: var(--gold); }
   .login .gold { margin-top: 20px; }
+  .google { width: 100%; margin-top: 22px; display: flex; align-items: center; justify-content: center; gap: 10px; background: #fff; color: #1F1F1F; border: 0; padding: 12px 18px; font-weight: 600; }
+  .google:disabled { opacity: .6; cursor: default; }
+  .or { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; margin-top: 18px; }
+  .or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
   .err { color: #E57373; font-size: 13px; min-height: 18px; margin-top: 12px; }
   details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
   .hidden { display: none; }
@@ -356,13 +406,15 @@ const PAGE = `<!doctype html>
 <div id="login" class="login hidden">
   <h1>Lexistence<span style="color:var(--gold)">hub</span></h1>
   <div class="muted">Yönetim paneli</div>
+  <button class="google" type="button" id="google"><svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" /><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" /><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" /><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" /></svg>Google ile giriş yap</button>
+  <div class="err" id="err" role="alert"></div>
+  <div class="or">veya e-posta ile</div>
   <form id="form">
     <label for="email">E-posta</label>
     <input id="email" type="email" autocomplete="username" required>
     <label for="password">Şifre</label>
     <input id="password" type="password" autocomplete="current-password" required>
     <button class="gold" type="submit" id="go">Giriş yap</button>
-    <div class="err" id="err"></div>
   </form>
 </div>
 
@@ -377,19 +429,19 @@ const PAGE = `<!doctype html>
   </div>
   <div class="stats" id="stats"></div>
   <section id="compareBox"><h2>Apple ve Google</h2><div class="box"><table id="compare"></table></div></section>
-  <section><h2>Satın alanlar <span id="buyNote"></span></h2><div class="box"><table id="buys"></table></div><p class="note hidden" id="buyWarn"></p></section>
+  <section id="buysBox"><h2>Satın alanlar <span id="buyNote"></span></h2><button class="chip hidden" type="button" id="buyChip"></button><div class="box"><table id="buys"></table></div><p class="note hidden" id="buyWarn"></p></section>
   <section id="manualBox"><h2>Elle verilen Premium <span>satın alma değil</span></h2><div class="box"><table id="manual"></table></div></section>
-  <section><h2>Son kaydolanlar <span id="peopleNote"></span></h2><div class="box"><table id="people"></table></div>
+  <section id="peopleBox"><h2>Son kaydolanlar <span id="peopleNote"></span></h2><button class="chip hidden" type="button" id="peopleChip"></button><div class="box"><table id="people"></table></div>
     <button class="ghost more" id="morePeople">Daha fazla göster</button></section>
   <section><h2>Son 30 gün kayıt <span id="chartNote"></span></h2><div class="box"><div class="chart" id="chart"></div></div></section>
-  <section><h2>Destek mesajları <span id="msgNote"></span></h2><div class="box"><table id="msgs"></table></div></section>
+  <section id="msgsBox"><h2>Destek mesajları <span id="msgNote"></span></h2><div class="box"><table id="msgs"></table></div></section>
 </div>
 
 <script>
 (() => {
   const $ = id => document.getElementById(id);
   const KEY = 'lex_admin_session';
-  let data = null, tab = 'all', peopleShown = 50;
+  let data = null, tab = 'all', peopleShown = 50, view = null;
 
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmt = iso => iso ? new Date(iso).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -409,6 +461,21 @@ const PAGE = `<!doctype html>
       (p.name || hidden ? '<div class="muted small">' + esc(p.email) + '</div>' : esc(p.email));
   };
   const pick = list => tab === 'all' ? list : list.filter(x => x.platform === tab);
+
+  // The cards at the top open their list, narrowed to what the card counts.
+  const VIEWS = {
+    people: { box: 'peopleBox' },
+    week: { box: 'peopleBox', list: 'people', label: 'Son 7 gün', keep: p => Date.now() - new Date(p.createdAt).getTime() < 7 * 86400000 },
+    buyers: { box: 'buysBox', list: 'buys', label: 'Yalnızca gerçek satın almalar', keep: p => p.test === false },
+    active: { box: 'buysBox', list: 'buys', label: 'Yalnızca aktif aboneler', keep: p => p.test === false && p.open },
+    messages: { box: 'msgsBox' },
+  };
+  const narrow = (name, list) => view && VIEWS[view].list === name ? list.filter(VIEWS[view].keep) : list;
+  function chip(id, name) {
+    const on = view && VIEWS[view].list === name;
+    $(id).classList.toggle('hidden', !on);
+    if (on) $(id).textContent = VIEWS[view].label + ' · Tümünü göster ✕';
+  }
 
   function session() { try { const s = JSON.parse(sessionStorage.getItem(KEY) || 'null'); return s && s.expiresAt * 1000 > Date.now() + 30000 ? s : null; } catch { return null; } }
   function show(which) { $('login').classList.toggle('hidden', which !== 'login'); $('app').classList.toggle('hidden', which !== 'app'); }
@@ -441,12 +508,12 @@ const PAGE = `<!doctype html>
     const unknown = tab === 'all' ? data.people.filter(p => !p.platform).length : 0;
 
     $('stats').innerHTML = [
-      [people.length, 'Kayıtlı hesap', tab === 'all' && unknown ? unknown + ' hesabın cihazı bilinmiyor' : ''],
-      [since(7), 'Son 7 gün kayıt', 'son 30 gün: ' + since(30)],
-      [new Set(real.map(p => p.email)).size, 'Satın alan', tests ? 'ayrıca ' + tests + ' test satın alması' : ''],
-      [openReal.length, 'Aktif abone', openReal.filter(p => p.status === 'cancelled').length + ' tanesi yenilemeyi kapattı'],
-      [msgs.length, 'Destek mesajı', ''],
-    ].map(([n, l, s]) => '<div class="stat"><div class="n">' + n + '</div><div class="l">' + l + '</div>' + (s ? '<div class="s">' + esc(s) + '</div>' : '') + '</div>').join('');
+      ['people', people.length, 'Kayıtlı hesap', tab === 'all' && unknown ? unknown + ' hesabın cihazı bilinmiyor' : ''],
+      ['week', since(7), 'Son 7 gün kayıt', 'son 30 gün: ' + since(30)],
+      ['buyers', new Set(real.map(p => p.email)).size, 'Satın alan', tests ? 'ayrıca ' + tests + ' test satın alması' : ''],
+      ['active', openReal.length, 'Aktif abone', openReal.filter(p => p.status === 'cancelled').length + ' tanesi yenilemeyi kapattı'],
+      ['messages', msgs.length, 'Destek mesajı', ''],
+    ].map(([v, n, l, s]) => '<button type="button" class="stat' + (v === view ? ' on' : '') + '" data-v="' + v + '" aria-pressed="' + (v === view) + '"><div class="n">' + n + '</div><div class="l">' + l + '</div>' + (s ? '<div class="s">' + esc(s) + '</div>' : '') + '</button>').join('');
 
     // Sign-ups per day, last 30 days
     const counts = Array.from({ length: 30 }, (_, i) => {
@@ -473,10 +540,12 @@ const PAGE = `<!doctype html>
       lines.map(([l, f]) => '<tr><td>' + l + '</td>' + cols.map(c => '<td>' + f(c[0]) + '</td>').join('') + '</tr>').join('');
 
     $('buyNote').textContent = real.length + ' gerçek, ' + tests + ' test' + (buys.length > real.length + tests ? ', ' + (buys.length - real.length - tests) + ' belirsiz' : '');
+    const buysNow = narrow('buys', buys);
+    chip('buyChip', 'buys');
     $('buys').innerHTML = '<tr><th>Kişi</th><th>Mağaza</th><th>Tür</th><th>Durum</th><th>Paket</th><th>İlk satın alma</th><th>Son ödeme</th><th>Bitiş</th><th>Tutar</th></tr>' +
-      (buys.length ? buys.map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform) + '</td><td>' + kind(p.test) + '</td><td>' + tag(STATUS[p.status]) + '</td><td>' + product(p.product) +
+      (buysNow.length ? buysNow.map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform) + '</td><td>' + kind(p.test) + '</td><td>' + tag(STATUS[p.status]) + '</td><td>' + product(p.product) +
         '</td><td>' + fmt(p.boughtAt) + '</td><td class="muted">' + fmt(p.paidAt) + '</td><td>' + day(p.expiresAt) + '</td><td>' + esc(p.price || '—') + '</td></tr>').join('')
-        : '<tr><td colspan="9" class="muted">Henüz satın alma yok</td></tr>');
+        : '<tr><td colspan="9" class="muted">' + (buys.length ? 'Bu listede kayıt yok' : 'Henüz satın alma yok') + '</td></tr>');
     $('buyWarn').classList.toggle('hidden', !data.missing);
     $('buyWarn').textContent = data.missing + ' hesabın satın alma ayrıntısı RevenueCat’ten alınamadı; liste eksik olabilir.';
 
@@ -484,12 +553,14 @@ const PAGE = `<!doctype html>
     $('manual').innerHTML = '<tr><th>Kişi</th><th>Durum</th><th>Bitiş</th><th>Verildiği tarih</th></tr>' +
       data.manual.map(p => '<tr><td>' + who(p) + '</td><td>' + tag(p.active ? ['accent', 'Aktif'] : ['off', 'Bitti']) + '</td><td>' + (p.expiresAt ? day(p.expiresAt) : 'süresiz') + '</td><td class="muted">' + fmt(p.updatedAt) + '</td></tr>').join('');
 
-    $('peopleNote').textContent = people.length + ' hesap';
+    const peopleNow = narrow('people', people);
+    chip('peopleChip', 'people');
+    $('peopleNote').textContent = peopleNow.length + ' hesap';
     $('people').innerHTML = '<tr><th>Kişi</th><th>Cihaz</th><th>Üyelik</th><th>Giriş yöntemi</th><th>Kayıt</th><th>Son giriş</th><th>E-posta onayı</th></tr>' +
-      (people.length ? people.slice(0, peopleShown).map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform, p.guessed) + '</td><td>' + (PLAN[p.plan] ? tag(PLAN[p.plan]) : '<span class="muted">Ücretsiz</span>') + '</td><td class="muted">' + esc(p.method) +
+      (peopleNow.length ? peopleNow.slice(0, peopleShown).map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform, p.guessed) + '</td><td>' + (PLAN[p.plan] ? tag(PLAN[p.plan]) : '<span class="muted">Ücretsiz</span>') + '</td><td class="muted">' + esc(p.method) +
         '</td><td>' + fmt(p.createdAt) + '</td><td class="muted">' + fmt(p.lastSignInAt) + '</td><td>' + (p.confirmed ? '✓' : '<span class="muted">bekliyor</span>') + '</td></tr>').join('')
         : '<tr><td colspan="7" class="muted">Kayıt yok</td></tr>');
-    $('morePeople').classList.toggle('hidden', people.length <= peopleShown);
+    $('morePeople').classList.toggle('hidden', peopleNow.length <= peopleShown);
 
     $('msgNote').textContent = msgs.length + ' mesaj';
     $('msgs').innerHTML = '<tr><th>Tarih</th><th>Konu</th><th>Cihaz</th><th>E-posta</th><th>Mesaj</th></tr>' +
@@ -497,6 +568,39 @@ const PAGE = `<!doctype html>
         '</td><td><a style="color:var(--gold)" href="mailto:' + esc(m.email) + '?subject=' + encodeURIComponent('[' + m.ref + '] Lexistencehub') + '">' + esc(m.email) + '</a></td><td class="wrapok">' + esc(m.message) +
         '<details><summary>Ayrıntılar</summary><div class="mono muted">' + Object.entries(m.context || {}).map(([k, v]) => esc(k) + ': ' + esc(v)).join('<br>') + '</div></details></td></tr>').join('')
         : '<tr><td colspan="5" class="muted">Mesaj yok</td></tr>');
+  }
+
+  const VERIFIER = 'lex_admin_verifier';
+  const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/[+]/g, '-').replace(/[/]/g, '_').replace(/=/g, '');
+  $('google').addEventListener('click', async () => {
+    $('google').disabled = true;
+    const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+    sessionStorage.setItem(VERIFIER, verifier);
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+    location.href = '/api/admin/google?challenge=' + b64(new Uint8Array(hash));
+  });
+  window.addEventListener('pageshow', () => { $('google').disabled = false; });
+
+  // Back from Google: ?code=... (or ?error=...). The address is cleaned at once.
+  async function start() {
+    const q = new URLSearchParams(location.search), code = q.get('code'), failed = q.get('error');
+    const verifier = sessionStorage.getItem(VERIFIER);
+    sessionStorage.removeItem(VERIFIER);
+    if (code || failed || location.hash) history.replaceState(null, '', '/admin');
+    if (!code) {
+      if (failed) $('err').textContent = failed === 'access_denied' ? 'Google girişi iptal edildi.' : 'Google girişi tamamlanmadı. Tekrar dene.';
+      return load();
+    }
+    show('login');
+    $('google').disabled = true; $('go').disabled = true;
+    try {
+      const r = await fetch('/api/admin/google', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, verifier }) });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.message || 'Google girişi tamamlanmadı. Tekrar dene.');
+      sessionStorage.setItem(KEY, JSON.stringify(body));
+      await load();
+    } catch (err) { $('err').textContent = err.message; }
+    finally { $('google').disabled = false; $('go').disabled = false; }
   }
 
   $('form').addEventListener('submit', async e => {
@@ -519,10 +623,17 @@ const PAGE = `<!doctype html>
     [...$('tabs').children].forEach(x => x.classList.toggle('on', x === b));
     render();
   });
+  $('stats').addEventListener('click', e => {
+    const b = e.target.closest('[data-v]'); if (!b) return;
+    view = b.dataset.v; peopleShown = 50;
+    render();
+    $(VIEWS[view].box).scrollIntoView({ block: 'start' });
+  });
+  for (const id of ['buyChip', 'peopleChip']) $(id).addEventListener('click', () => { view = null; render(); });
   $('morePeople').addEventListener('click', () => { peopleShown += 100; render(); });
   $('reload').addEventListener('click', load);
   $('out').addEventListener('click', () => { sessionStorage.removeItem(KEY); data = null; show('login'); });
-  load();
+  start();
 })();
 </script>
 </body>
