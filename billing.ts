@@ -48,21 +48,41 @@ interface RcEntitlement {
   grace_period_expires_date?: string | null;
   product_identifier: string;
 }
+export interface RcSubscription {
+  store?: string;
+  purchase_date?: string; // the latest payment
+  original_purchase_date?: string; // the first one
+  expires_date?: string | null;
+  grace_period_expires_date?: string | null;
+  unsubscribe_detected_at?: string | null; // auto-renewal turned off
+  billing_issues_detected_at?: string | null;
+  refunded_at?: string | null;
+  is_sandbox?: boolean; // a test purchase: no money was charged
+  period_type?: string; // "normal" | "trial" | "intro"
+  price?: { amount?: number; currency?: string } | null; // not always sent
+}
 interface RcSubscriber {
   entitlements?: Record<string, RcEntitlement>;
-  subscriptions?: Record<string, { store?: string }>;
+  subscriptions?: Record<string, RcSubscription>;
+}
+
+export const billingConfigured = () => Boolean(SECRET);
+
+/* The customer as RevenueCat knows them now. */
+export async function readSubscriber(userId: string): Promise<RcSubscriber | undefined> {
+  if (!SECRET) throw new Error("billing_not_configured");
+  const res = await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(userId)}`, {
+    headers: { Authorization: `Bearer ${SECRET}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`revenuecat_${res.status}`);
+  return ((await res.json()) as { subscriber?: RcSubscriber }).subscriber;
 }
 
 /* Reads the subscriber from RevenueCat and writes the plan. Returns what was written. */
 export async function syncPlan(userId: string): Promise<{ plan: "free" | "premium"; expiresAt: string | null }> {
   if (!admin) throw new Error("accounts_not_configured");
-  if (!SECRET) throw new Error("billing_not_configured");
-
-  const res = await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(userId)}`, {
-    headers: { Authorization: `Bearer ${SECRET}`, Accept: "application/json" },
-  });
-  if (!res.ok) throw new Error(`revenuecat_${res.status}`);
-  const { subscriber } = (await res.json()) as { subscriber?: RcSubscriber };
+  const subscriber = await readSubscriber(userId);
 
   const ent = subscriber?.entitlements?.[ENTITLEMENT];
   const ends = [ent?.expires_date, ent?.grace_period_expires_date].filter(Boolean).map(d => Date.parse(d as string));

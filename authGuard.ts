@@ -1,6 +1,6 @@
 import "dotenv/config";
 import type { Express, NextFunction, Request, Response } from "express";
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 
 /* WHO IS CALLING, AND WHAT MAY THEY USE
 
@@ -46,6 +46,20 @@ const TTL = 60_000;
 const tokenCache = new Map<string, { caller: Caller; at: number }>();
 const planCache = new Map<string, { premium: boolean; at: number }>();
 
+/* The device for the team panel, seen from where the app calls: app versions that do not
+   note it themselves are covered too. Written once, only while the account has none. */
+const APP_ORIGIN: Record<string, "ios" | "android"> = { "capacitor://localhost": "ios", "https://localhost": "android" };
+function notePlatform(req: Request, user: User) {
+  const platform = APP_ORIGIN[String(req.headers.origin || "")];
+  if (!admin || !platform || user.user_metadata?.platform) return;
+  admin.auth.admin
+    .updateUserById(user.id, { user_metadata: { ...user.user_metadata, platform } })
+    .then(({ error }) => {
+      if (error) console.error("Platform note error:", error.message);
+    })
+    .catch(() => {});
+}
+
 export async function callerOf(req: Request): Promise<Caller | null> {
   if (!admin) return null;
   const header = req.headers.authorization || "";
@@ -55,6 +69,7 @@ export async function callerOf(req: Request): Promise<Caller | null> {
   if (hit && Date.now() - hit.at < TTL) return hit.caller;
   const { data, error } = await admin.auth.getUser(token);
   if (error || !data.user) return null;
+  notePlatform(req, data.user);
   const caller = { userId: data.user.id, email: data.user.email ?? null };
   tokenCache.set(token, { caller, at: Date.now() });
   if (tokenCache.size > 5000) tokenCache.clear();

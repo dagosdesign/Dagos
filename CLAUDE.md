@@ -95,5 +95,6 @@ Güvenlik incelemesi ve düzeltmeler:
 ## Yönetim paneli (Ara 2026)
 - `/admin` (`adminPanel.ts`): salt okunur; kayıtlar, Premium (Apple/Google/elle), destek mesajları; Tümü/Apple/Google sekmeleri.
 - Giriş: Lexistencehub hesabı e-posta + şifre; sadece Render env `ADMIN_EMAILS` (virgülle) listesindekiler. Service anahtarı sunucuda kalır.
-- Cihaz bilgisi: uygulama girişte `user_metadata.platform` yazar (`auth.ts` → `notePlatform`); eski hesaplarda "?" (Apple girişi = iPhone, tahmini).
+- Cihaz bilgisi: uygulama girişte `user_metadata.platform` yazar (`auth.ts` → `notePlatform`); eski hesaplarda "?" (Apple girişi = iPhone, tahmini). Eski sürümler için sunucu da isteğin kaynağından yazar (`authGuard.ts` → `notePlatform`).
+- Satın alanlar RevenueCat’ten canlı okunur (`billing.ts` → `readSubscriber`, 60 sn önbellek): gerçek/test, iptal, bitiş, iade. `entitlements` yalnızca bugünkü planı bilir; süresi bitenler orada `free` olur. Silinen hesapların satın almaları panelde görünmez.
 - Destek mesajları artık `support_messages` tablosuna da yazılıyor (Render'daki `data/support.json` deploy'da siliniyordu).

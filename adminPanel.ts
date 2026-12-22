@@ -2,11 +2,14 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { createClient, type User } from "@supabase/supabase-js";
 import { admin, callerOf, clientIp } from "./authGuard";
 import { recentTickets } from "./supportApi";
+import { billingConfigured, readSubscriber, type RcSubscription } from "./billing";
 
 /* THE TEAM'S PANEL: /admin
 
-   One read-only page for the team: who signed up, who is Premium (App Store / Google
-   Play), and the Help & Support messages - split by Apple and Google.
+   One read-only page for the team: who signed up, who bought Premium (App Store / Google
+   Play, also the ended ones), and the Help & Support messages - split by Apple and Google.
+   Purchases are read from RevenueCat, because the entitlements table only knows the plan
+   of today: not when it was bought, whether it renews, or that it was a test purchase.
 
    Who may open it: the addresses in ADMIN_EMAILS (comma separated, Render environment).
    They sign in with their Lexistencehub account (e-mail + password); the server checks
@@ -43,6 +46,103 @@ function platformOfUser(u: User): { platform: Platform; guessed: boolean } {
   const providers: string[] = (u.app_metadata as { providers?: string[] } | undefined)?.providers ?? [];
   if (providers.includes("apple")) return { platform: "ios", guessed: true };
   return { platform: null, guessed: false };
+}
+
+/* The name from Apple / Google or the sign-up form: the only way to recognise someone who
+   chose Apple's "Hide My Email" (their address is a random @privaterelay.appleid.com). */
+function nameOf(u: User | undefined): string {
+  const m = (u?.user_metadata ?? {}) as { full_name?: string; name?: string };
+  return String(m.full_name || m.name || "").trim().slice(0, 60);
+}
+
+/* ---- purchases ---- */
+type PurchaseStatus = "active" | "trial" | "cancelled" | "billing" | "ended" | "refunded" | "unknown";
+interface Purchase {
+  userId: string;
+  email: string;
+  name: string;
+  platform: Platform;
+  product: string;
+  status: PurchaseStatus;
+  open: boolean; // Premium is on right now
+  test: boolean | null; // null: not known (RevenueCat did not answer)
+  boughtAt: string | null;
+  paidAt: string | null;
+  expiresAt: string | null;
+  price: string | null;
+}
+
+const STORE_PLATFORM: Record<string, Platform> = { app_store: "ios", mac_app_store: "ios", play_store: "android" };
+
+function statusOf(s: RcSubscription, now: number): { status: PurchaseStatus; open: boolean } {
+  if (s.refunded_at) return { status: "refunded", open: false };
+  const ends = [s.expires_date, s.grace_period_expires_date].filter(Boolean).map(d => Date.parse(d as string));
+  if (ends.length && Math.max(...ends) <= now) return { status: "ended", open: false };
+  if (s.billing_issues_detected_at) return { status: "billing", open: true };
+  if (s.unsubscribe_detected_at) return { status: "cancelled", open: true };
+  return { status: s.period_type === "trial" ? "trial" : "active", open: true };
+}
+
+const MAX_BUYERS = 400; // newest first; one RevenueCat request each
+const SUBS_TTL = 60_000;
+const subsCache = new Map<string, { subs: Record<string, RcSubscription>; at: number }>();
+
+async function subscriptionsOf(userId: string): Promise<Record<string, RcSubscription>> {
+  const hit = subsCache.get(userId);
+  if (hit && Date.now() - hit.at < SUBS_TTL) return hit.subs;
+  const subs = (await readSubscriber(userId))?.subscriptions ?? {};
+  if (subsCache.size > 2000) subsCache.clear();
+  subsCache.set(userId, { subs, at: Date.now() });
+  return subs;
+}
+
+interface PlanRow {
+  user_id: string;
+  plan: string;
+  expires_at: string | null;
+  source: string;
+  updated_at: string;
+}
+
+async function purchasesOf(rows: PlanRow[], userOf: Map<string, User>): Promise<{ purchases: Purchase[]; missing: number }> {
+  const now = Date.now();
+  const list = rows.slice(0, MAX_BUYERS);
+  const purchases: Purchase[] = [];
+  let missing = rows.length - list.length;
+  let next = 0;
+  const worker = async () => {
+    while (next < list.length) {
+      const row = list[next++];
+      const who = { userId: row.user_id, email: userOf.get(row.user_id)?.email ?? "", name: nameOf(userOf.get(row.user_id)) };
+      try {
+        for (const [product, s] of Object.entries(await subscriptionsOf(row.user_id))) {
+          const platform = STORE_PLATFORM[s.store ?? ""];
+          if (!platform) continue; // granted by hand in RevenueCat: not a purchase
+          purchases.push({
+            ...who,
+            platform,
+            product,
+            ...statusOf(s, now),
+            test: Boolean(s.is_sandbox),
+            boughtAt: s.original_purchase_date ?? s.purchase_date ?? null,
+            paidAt: s.purchase_date ?? null,
+            expiresAt: s.expires_date ?? null,
+            price: typeof s.price?.amount === "number" && s.price.amount > 0 ? `${s.price.amount.toFixed(2)} ${s.price.currency ?? ""}`.trim() : null,
+          });
+        }
+      } catch (err: any) {
+        // Still listed, with the little the plan row knows.
+        if (billingConfigured()) console.error("Admin purchases error:", err?.message || err);
+        missing++;
+        const platform = STORE_PLATFORM[row.source];
+        if (!platform) continue;
+        const open = row.plan === "premium" && (!row.expires_at || Date.parse(row.expires_at) > now);
+        purchases.push({ ...who, platform, product: "", status: open ? "unknown" : "ended", open, test: null, boughtAt: null, paidAt: null, expiresAt: row.expires_at, price: null });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+  return { purchases, missing };
 }
 
 function platformOfAgent(agent: string | undefined): Platform {
@@ -103,38 +203,52 @@ export function registerAdminPanel(app: Express) {
     try {
       const [users, ents, support] = await Promise.all([
         allUsers(),
-        admin!.from("entitlements").select("user_id,plan,expires_at,source,updated_at"),
+        admin!.from("entitlements").select("user_id,plan,expires_at,source,updated_at").order("updated_at", { ascending: false }),
         admin!.from("support_messages").select("ref,topic,email,message,context,created_at").order("created_at", { ascending: false }).limit(200),
       ]);
       if (ents.error) throw new Error(ents.error.message);
 
-      const emailOf = new Map(users.map(u => [u.id, u.email ?? ""]));
+      const userOf = new Map(users.map(u => [u.id, u]));
       const now = Date.now();
 
+      const rows = (ents.data ?? []) as PlanRow[];
+      const byHand = rows.filter(e => e.plan === "premium" && e.source === "manual");
+      const { purchases, missing } = await purchasesOf(rows.filter(e => !byHand.includes(e)), userOf);
+
+      const manual = byHand.map(e => ({
+        email: userOf.get(e.user_id)?.email ?? "",
+        name: nameOf(userOf.get(e.user_id)),
+        expiresAt: e.expires_at,
+        active: !e.expires_at || Date.parse(e.expires_at) > now,
+        updatedAt: e.updated_at,
+      }));
+
+      const handIds = new Set(byHand.filter(e => !e.expires_at || Date.parse(e.expires_at) > now).map(e => e.user_id));
+      const bought = new Map<string, Purchase[]>();
+      for (const p of purchases) bought.set(p.userId, [...(bought.get(p.userId) ?? []), p]);
+
       const people = users.map(u => {
-        const { platform, guessed } = platformOfUser(u);
+        let { platform, guessed } = platformOfUser(u);
+        const own = bought.get(u.id) ?? [];
+        // Nothing noted, but the account bought in a store: then that is its device.
+        if ((!platform || guessed) && own.length) {
+          platform = own[0].platform;
+          guessed = false;
+        }
         const providers: string[] = (u.app_metadata as { providers?: string[] } | undefined)?.providers ?? [];
+        const open = own.find(p => p.open && p.test === false) ?? own.find(p => p.open);
         return {
           email: u.email ?? "",
+          name: nameOf(u),
           createdAt: u.created_at,
           lastSignInAt: u.last_sign_in_at ?? null,
           confirmed: Boolean(u.email_confirmed_at),
           method: providers.join(", ") || "email",
           platform,
           guessed,
+          plan: open ? (open.test ? "test" : "premium") : handIds.has(u.id) ? "manual" : own.some(p => p.test === false) ? "past" : "free",
         };
       });
-
-      const premium = (ents.data ?? [])
-        .filter(e => e.plan === "premium")
-        .map(e => ({
-          email: emailOf.get(e.user_id) ?? "(deleted)",
-          source: e.source as string,
-          platform: (e.source === "app_store" ? "ios" : e.source === "play_store" ? "android" : null) as Platform,
-          expiresAt: e.expires_at as string | null,
-          active: !e.expires_at || new Date(e.expires_at).getTime() > now,
-          updatedAt: e.updated_at as string,
-        }));
 
       // Messages: the table, plus any still only in this server's memory.
       const stored = (support.data ?? []).map(m => ({
@@ -160,7 +274,7 @@ export function registerAdminPanel(app: Express) {
         }));
       const messages = [...stored, ...memory].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 200);
 
-      res.json({ generatedAt: new Date().toISOString(), people, premium, messages });
+      res.json({ generatedAt: new Date().toISOString(), people, purchases: purchases.map(({ userId: _id, ...p }) => p), manual, missing, messages });
     } catch (err: any) {
       console.error("Admin overview error:", err?.message || err);
       res.status(500).json({ message: "Veriler yüklenemedi." });
@@ -184,7 +298,7 @@ const PAGE = `<!doctype html>
   :root { color-scheme: dark; --gold: #F5B82E; --line: #262626; --card: #0B0B0B; --muted: #A5A5A5; }
   * { box-sizing: border-box; }
   body { margin: 0; background: #050505; color: #fff; font: 14px/1.5 Inter, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 18px 64px; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 24px 18px 64px; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
   .brand { font: 600 26px/1 "Cormorant Garamond", Georgia, serif; letter-spacing: .01em; }
   .brand b { color: var(--gold); font-weight: 600; }
@@ -216,8 +330,13 @@ const PAGE = `<!doctype html>
   .tag.ios { color: #fff; border-color: #3a3a3a; }
   .tag.android { color: #9BE29B; border-color: #2c4a2c; }
   .tag.accent { color: var(--gold); border-color: #5a4512; }
+  .tag.test { color: #8FB8E8; border-color: #26384d; }
+  .tag.warn { color: #F0A35E; border-color: #55371a; }
   .tag.off { color: #E57373; border-color: #4a2525; }
   .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .note { color: #F0A35E; font-size: 12px; margin: 10px 2px 0; }
+  #compare td + td, #compare th + th { text-align: right; font-variant-numeric: tabular-nums; }
   .chart { display: flex; align-items: flex-end; gap: 3px; height: 90px; padding: 14px; }
   .chart div { flex: 1; background: var(--gold); opacity: .85; border-radius: 3px 3px 0 0; min-height: 2px; position: relative; }
   .chart div:hover { opacity: 1; }
@@ -257,10 +376,12 @@ const PAGE = `<!doctype html>
     <button data-p="all" class="on">Tümü</button><button data-p="ios">Apple</button><button data-p="android">Google</button>
   </div>
   <div class="stats" id="stats"></div>
-  <section><h2>Son 30 gün kayıt <span id="chartNote"></span></h2><div class="box"><div class="chart" id="chart"></div></div></section>
-  <section><h2>Premium üyeler <span id="premNote"></span></h2><div class="box"><table id="prem"></table></div></section>
+  <section id="compareBox"><h2>Apple ve Google</h2><div class="box"><table id="compare"></table></div></section>
+  <section><h2>Satın alanlar <span id="buyNote"></span></h2><div class="box"><table id="buys"></table></div><p class="note hidden" id="buyWarn"></p></section>
+  <section id="manualBox"><h2>Elle verilen Premium <span>satın alma değil</span></h2><div class="box"><table id="manual"></table></div></section>
   <section><h2>Son kaydolanlar <span id="peopleNote"></span></h2><div class="box"><table id="people"></table></div>
     <button class="ghost more" id="morePeople">Daha fazla göster</button></section>
+  <section><h2>Son 30 gün kayıt <span id="chartNote"></span></h2><div class="box"><div class="chart" id="chart"></div></div></section>
   <section><h2>Destek mesajları <span id="msgNote"></span></h2><div class="box"><table id="msgs"></table></div></section>
 </div>
 
@@ -275,6 +396,18 @@ const PAGE = `<!doctype html>
   const day = iso => iso ? new Date(iso).toLocaleDateString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '—';
   const plat = (p, guessed) => p === 'ios' ? '<span class="tag ios">Apple' + (guessed ? ' · tahmini' : '') + '</span>'
     : p === 'android' ? '<span class="tag android">Google</span>' : p === 'web' ? '<span class="tag">Web</span>' : '<span class="tag">?</span>';
+  const STATUS = { active: ['accent', 'Aktif'], trial: ['accent', 'Deneme süresi'], cancelled: ['warn', 'İptal etti, süresi sürüyor'], billing: ['warn', 'Ödeme alınamadı'],
+    ended: ['off', 'Bitti'], refunded: ['off', 'İade edildi'], unknown: ['accent', 'Premium açık'] };
+  const PLAN = { premium: ['accent', 'Premium'], test: ['test', 'Test'], manual: ['accent', 'Elle verildi'], past: ['off', 'Eski üye'] };
+  const tag = ([cls, text]) => '<span class="tag ' + cls + '">' + text + '</span>';
+  const kind = t => t === null ? '<span class="tag">?</span>' : t ? tag(['test', 'Test']) : tag(['accent', 'Gerçek']);
+  const product = id => /year|annual/i.test(id) ? 'Yıllık' : /month/i.test(id) ? 'Aylık' : esc(id) || '—';
+  const who = p => {
+    if (!p.email) return '<span class="muted">silinmiş hesap</span>';
+    const hidden = /@privaterelay[.]appleid[.]com$/i.test(p.email);
+    return (p.name ? esc(p.name) : hidden ? '<span class="muted">Adı yok</span>' : '') + (hidden ? ' <span class="tag">Apple · gizli e-posta</span>' : '') +
+      (p.name || hidden ? '<div class="muted small">' + esc(p.email) + '</div>' : esc(p.email));
+  };
   const pick = list => tab === 'all' ? list : list.filter(x => x.platform === tab);
 
   function session() { try { const s = JSON.parse(sessionStorage.getItem(KEY) || 'null'); return s && s.expiresAt * 1000 > Date.now() + 30000 ? s : null; } catch { return null; } }
@@ -299,18 +432,19 @@ const PAGE = `<!doctype html>
     if (!data) return;
     const now = Date.now(), D = 86400000;
     const people = pick(data.people).slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    const prem = pick(data.premium).slice().sort((a, b) => (b.active - a.active) || b.updatedAt.localeCompare(a.updatedAt));
+    // Real purchases first, then the newest.
+    const buys = pick(data.purchases).slice().sort((a, b) => (a.test === true) - (b.test === true) || (b.paidAt || '').localeCompare(a.paidAt || ''));
     const msgs = pick(data.messages);
     const since = days => people.filter(p => now - new Date(p.createdAt).getTime() < days * D).length;
-    const activePrem = prem.filter(p => p.active);
+    const real = buys.filter(p => p.test === false), tests = buys.filter(p => p.test).length;
+    const openReal = real.filter(p => p.open);
     const unknown = tab === 'all' ? data.people.filter(p => !p.platform).length : 0;
 
     $('stats').innerHTML = [
-      [people.length, 'Toplam hesap', tab === 'all' && unknown ? unknown + ' hesabın cihazı bilinmiyor' : ''],
-      [since(1), 'Son 24 saat', ''],
-      [since(7), 'Son 7 gün', ''],
-      [since(30), 'Son 30 gün', ''],
-      [activePrem.length, 'Aktif Premium', tab === 'all' ? 'Apple ' + activePrem.filter(p => p.platform === 'ios').length + ' · Google ' + activePrem.filter(p => p.platform === 'android').length + ' · elle ' + activePrem.filter(p => !p.platform).length : ''],
+      [people.length, 'Kayıtlı hesap', tab === 'all' && unknown ? unknown + ' hesabın cihazı bilinmiyor' : ''],
+      [since(7), 'Son 7 gün kayıt', 'son 30 gün: ' + since(30)],
+      [new Set(real.map(p => p.email)).size, 'Satın alan', tests ? 'ayrıca ' + tests + ' test satın alması' : ''],
+      [openReal.length, 'Aktif abone', openReal.filter(p => p.status === 'cancelled').length + ' tanesi yenilemeyi kapattı'],
       [msgs.length, 'Destek mesajı', ''],
     ].map(([n, l, s]) => '<div class="stat"><div class="n">' + n + '</div><div class="l">' + l + '</div>' + (s ? '<div class="s">' + esc(s) + '</div>' : '') + '</div>').join('');
 
@@ -323,17 +457,38 @@ const PAGE = `<!doctype html>
     $('chart').innerHTML = counts.map(c => '<div style="height:' + Math.max(2, (c.n / max) * 100) + '%" title="' + day(c.k) + ': ' + c.n + ' kayıt"></div>').join('');
     $('chartNote').textContent = 'en yüksek: ' + max + ' / gün';
 
-    $('premNote').textContent = activePrem.length + ' aktif, ' + (prem.length - activePrem.length) + ' süresi bitmiş';
-    $('prem').innerHTML = '<tr><th>E-posta</th><th>Mağaza</th><th>Durum</th><th>Bitiş</th><th>Son değişiklik</th></tr>' +
-      (prem.length ? prem.map(p => '<tr><td>' + esc(p.email) + '</td><td>' + (p.platform ? plat(p.platform) : '<span class="tag accent">Elle verildi</span>') + '</td><td>' +
-        (p.active ? '<span class="tag accent">Aktif</span>' : '<span class="tag off">Bitti</span>') + '</td><td>' + (p.expiresAt ? day(p.expiresAt) : 'süresiz') + '</td><td class="muted">' + fmt(p.updatedAt) + '</td></tr>').join('')
-        : '<tr><td colspan="5" class="muted">Kayıt yok</td></tr>');
+    const cols = [['ios', 'Apple'], ['android', 'Google'], [null, 'Diğer']];
+    const inCol = (list, k) => list.filter(x => k ? x.platform === k : x.platform !== 'ios' && x.platform !== 'android');
+    const recent = p => now - new Date(p.createdAt).getTime() < 30 * D;
+    const lines = [
+      ['Kayıtlı hesap', k => inCol(data.people, k).length],
+      ['Son 30 gün kayıt', k => inCol(data.people, k).filter(recent).length],
+      ['Satın alan', k => k ? new Set(inCol(data.purchases, k).filter(p => p.test === false).map(p => p.email)).size : '—'],
+      ['Aktif abone', k => k ? inCol(data.purchases, k).filter(p => p.test === false && p.open).length : '—'],
+      ['Bitti / iade', k => k ? inCol(data.purchases, k).filter(p => p.test === false && !p.open).length : '—'],
+      ['Test satın alması', k => k ? inCol(data.purchases, k).filter(p => p.test).length : '—'],
+    ];
+    $('compareBox').classList.toggle('hidden', tab !== 'all');
+    $('compare').innerHTML = '<tr><th></th>' + cols.map(c => '<th>' + c[1] + '</th>').join('') + '</tr>' +
+      lines.map(([l, f]) => '<tr><td>' + l + '</td>' + cols.map(c => '<td>' + f(c[0]) + '</td>').join('') + '</tr>').join('');
+
+    $('buyNote').textContent = real.length + ' gerçek, ' + tests + ' test' + (buys.length > real.length + tests ? ', ' + (buys.length - real.length - tests) + ' belirsiz' : '');
+    $('buys').innerHTML = '<tr><th>Kişi</th><th>Mağaza</th><th>Tür</th><th>Durum</th><th>Paket</th><th>İlk satın alma</th><th>Son ödeme</th><th>Bitiş</th><th>Tutar</th></tr>' +
+      (buys.length ? buys.map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform) + '</td><td>' + kind(p.test) + '</td><td>' + tag(STATUS[p.status]) + '</td><td>' + product(p.product) +
+        '</td><td>' + fmt(p.boughtAt) + '</td><td class="muted">' + fmt(p.paidAt) + '</td><td>' + day(p.expiresAt) + '</td><td>' + esc(p.price || '—') + '</td></tr>').join('')
+        : '<tr><td colspan="9" class="muted">Henüz satın alma yok</td></tr>');
+    $('buyWarn').classList.toggle('hidden', !data.missing);
+    $('buyWarn').textContent = data.missing + ' hesabın satın alma ayrıntısı RevenueCat’ten alınamadı; liste eksik olabilir.';
+
+    $('manualBox').classList.toggle('hidden', tab !== 'all' || !data.manual.length);
+    $('manual').innerHTML = '<tr><th>Kişi</th><th>Durum</th><th>Bitiş</th><th>Verildiği tarih</th></tr>' +
+      data.manual.map(p => '<tr><td>' + who(p) + '</td><td>' + tag(p.active ? ['accent', 'Aktif'] : ['off', 'Bitti']) + '</td><td>' + (p.expiresAt ? day(p.expiresAt) : 'süresiz') + '</td><td class="muted">' + fmt(p.updatedAt) + '</td></tr>').join('');
 
     $('peopleNote').textContent = people.length + ' hesap';
-    $('people').innerHTML = '<tr><th>E-posta</th><th>Cihaz</th><th>Giriş yöntemi</th><th>Kayıt</th><th>Son giriş</th><th>E-posta onayı</th></tr>' +
-      (people.length ? people.slice(0, peopleShown).map(p => '<tr><td>' + esc(p.email) + '</td><td>' + plat(p.platform, p.guessed) + '</td><td class="muted">' + esc(p.method) +
+    $('people').innerHTML = '<tr><th>Kişi</th><th>Cihaz</th><th>Üyelik</th><th>Giriş yöntemi</th><th>Kayıt</th><th>Son giriş</th><th>E-posta onayı</th></tr>' +
+      (people.length ? people.slice(0, peopleShown).map(p => '<tr><td>' + who(p) + '</td><td>' + plat(p.platform, p.guessed) + '</td><td>' + (PLAN[p.plan] ? tag(PLAN[p.plan]) : '<span class="muted">Ücretsiz</span>') + '</td><td class="muted">' + esc(p.method) +
         '</td><td>' + fmt(p.createdAt) + '</td><td class="muted">' + fmt(p.lastSignInAt) + '</td><td>' + (p.confirmed ? '✓' : '<span class="muted">bekliyor</span>') + '</td></tr>').join('')
-        : '<tr><td colspan="6" class="muted">Kayıt yok</td></tr>');
+        : '<tr><td colspan="7" class="muted">Kayıt yok</td></tr>');
     $('morePeople').classList.toggle('hidden', people.length <= peopleShown);
 
     $('msgNote').textContent = msgs.length + ' mesaj';
