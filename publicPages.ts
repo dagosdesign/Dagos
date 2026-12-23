@@ -6,6 +6,7 @@ import { TERMS_EN, TERMS_TR } from "./src/data/termsOfUse";
 
    The server keeps only what the stores and the sign-in e-mails need:
    /                 a landing page (and where e-mail links land: "confirmed, go back to the app")
+   /about            what the app is (the home page Google shows and checks for "Sign in with Google")
    /privacy          Privacy Policy   (required by the App Store and Google Play)
    /terms            Terms of Use     (required by the App Store and Google Play)
    /account/delete   how to delete the account, with a request form (required by Google Play)
@@ -113,6 +114,36 @@ ${storeCard()}
       )
     );
   });
+
+  /* Google shows the name Lexistencehub on its sign-in screen only after it has checked a home
+     page that explains the app and links to the Privacy Policy. "/" is the app itself, so
+     that page is here. Google Cloud > Branding > Application home page. */
+  app.get("/about", (_req: Request, res: Response) => {
+    res.type("html").send(
+      page(
+        "English learning app",
+        `<h1>Lexistencehub</h1>
+<p class="muted">Beyond English</p>
+<p>Lexistencehub, Türkçe konuşan öğrenciler için bir İngilizce öğrenme uygulamasıdır. Seviyenizi belirler; kelime, gramer, dinleme, konuşma ve yazma çalışmalarını, oyunları ve yapay zekâ koçu AI Lex’i seviyenize göre sunar.</p>
+<p>Lexistencehub is an English learning app for Turkish-speaking students. It finds your level, then teaches vocabulary, grammar, listening, speaking and writing with picture cards, stories, word games and AI Lex, an AI coach that corrects your mistakes.</p>
+${storeCard()}
+<div class="card">
+  <p style="margin-top:0"><strong style="color:#fff">Google ile giriş / Sign in with Google</strong></p>
+  <p>Google ile giriş yaptığınızda adınızı, e-posta adresinizi ve profil resminizin bağlantısını alırız. Bunları yalnızca hesabınızı açmak ve ilerlemenizi hesabınızda saklamak için kullanırız.</p>
+  <p>If you sign in with Google, we receive your name, e-mail address and a link to your profile picture. We use them only to create your account and keep your learning progress in it.</p>
+</div>
+<p><a href="/privacy">Gizlilik Politikası / Privacy Policy</a> · <a href="/terms">Kullanım Koşulları / Terms of Use</a></p>`
+      )
+    );
+  });
+
+  /* Google Search Console, "HTML file" check: the name of the file it gives (google….html). */
+  const googleFile = (process.env.GOOGLE_SITE_VERIFICATION || "").trim();
+  if (/^google[a-z0-9]+\.html$/i.test(googleFile)) {
+    app.get(`/${googleFile}`, (_req: Request, res: Response) => {
+      res.type("html").send(`google-site-verification: ${googleFile}`);
+    });
+  }
 
   app.get("/privacy", (_req: Request, res: Response) => {
     res.type("html").send(page("Privacy Policy", `<h1>Gizlilik Politikası / Privacy Policy</h1>${policyHtml(PRIVACY_TR)}<hr class="divider">${policyHtml(PRIVACY_EN)}`));
