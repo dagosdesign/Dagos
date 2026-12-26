@@ -1,6 +1,7 @@
 import type { Express, Request, Response } from "express";
 import { createHash, timingSafeEqual } from "crypto";
 import { admin, forgetPlan, guard } from "./authGuard";
+import { logTelegramChats, notifySale } from "./saleNotice";
 
 /* PREMIUM PURCHASES (Google Play / App Store through RevenueCat).
 
@@ -112,6 +113,7 @@ export async function syncPlan(userId: string): Promise<{ plan: "free" | "premiu
 }
 
 export function registerBillingRoutes(app: Express) {
+  void logTelegramChats();
   app.post("/api/billing/webhook", async (req: Request, res: Response) => {
     if (!WEBHOOK_AUTH) return res.status(503).json({ error: "billing_not_configured" });
     const auth = cleanSecret(String(req.headers.authorization || ""));
@@ -122,6 +124,7 @@ export function registerBillingRoutes(app: Express) {
     }
 
     const event = (req.body && req.body.event) || {};
+    void notifySale(event); // never holds up or fails the purchase
     if (event.type === "TEST") return res.json({ ok: true });
     // Everyone the event touches: the buyer, their aliases and both sides of a transfer.
     const ids = new Set<string>(
