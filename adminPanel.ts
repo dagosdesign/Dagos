@@ -37,6 +37,39 @@ function tooMany(ip: string): boolean {
   return list.length > 8;
 }
 
+/* Staying signed in. A sign-in is good for an hour; what renews it (Supabase's refresh token)
+   is kept in a cookie the page itself cannot read, sent only to /api/admin. Every renewal
+   replaces it, so the 30 days count from the last visit. */
+const COOKIE = "lex_admin";
+const cookieOptions = (req: Request) => ({ httpOnly: true, secure: req.secure, sameSite: "strict" as const, path: "/api/admin" });
+
+function keepSignedIn(req: Request, res: Response, refreshToken: string | undefined) {
+  res.setHeader("Cache-Control", "no-store");
+  if (refreshToken) res.cookie(COOKIE, refreshToken, { ...cookieOptions(req), maxAge: 30 * 86_400_000 });
+}
+
+function refreshTokenOf(req: Request): string {
+  const part = (req.headers.cookie ?? "").split(";").map(s => s.trim()).find(s => s.startsWith(COOKIE + "="));
+  try {
+    return part ? decodeURIComponent(part.slice(COOKIE.length + 1)) : "";
+  } catch {
+    return "";
+  }
+}
+
+interface AuthSession { access_token?: string; refresh_token?: string; expires_at?: number; expires_in?: number; user?: User }
+const endOf = (s: AuthSession) => s.expires_at ?? Math.floor(Date.now() / 1000) + (s.expires_in ?? 3600);
+
+async function askSupabase(grant: "pkce" | "refresh_token", body: object): Promise<{ status: number; session: AuthSession }> {
+  const r = await fetch(new URL("/auth/v1/token?grant_type=" + grant, supabaseUrl), {
+    method: "POST",
+    headers: { apikey: signInKey, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return { status: r.status, session: (await r.json().catch(() => ({}))) as AuthSession };
+}
+
 type Platform = "ios" | "android" | "web" | null;
 
 function platformOfUser(u: User): { platform: Platform; guessed: boolean } {
@@ -196,6 +229,7 @@ export function registerAdminPanel(app: Express) {
       void client.auth.signOut();
       return res.status(403).json({ message: "Bu hesabın panele erişimi yok." });
     }
+    keepSignedIn(req, res, data.session.refresh_token);
     res.json({ token: data.session.access_token, expiresAt: data.session.expires_at, email });
   });
 
@@ -223,21 +257,63 @@ export function registerAdminPanel(app: Express) {
     const verifier = String(req.body?.verifier ?? "");
     if (!code || !verifier || code.length > 200 || verifier.length > 200) return res.status(400).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
     try {
-      const r = await fetch(new URL("/auth/v1/token?grant_type=pkce", supabaseUrl), {
-        method: "POST",
-        headers: { apikey: signInKey, "Content-Type": "application/json" },
-        body: JSON.stringify({ auth_code: code, code_verifier: verifier }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const session = (await r.json().catch(() => ({}))) as { access_token?: string; expires_at?: number; expires_in?: number; user?: User };
+      const { status, session } = await askSupabase("pkce", { auth_code: code, code_verifier: verifier });
       const email = session.user?.email?.toLowerCase();
-      if (!r.ok || !session.access_token || !email) return res.status(401).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
+      if (status !== 200 || !session.access_token || !email) return res.status(401).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
       if (!adminEmails().includes(email)) return res.status(403).json({ message: `${email} adresinin panele erişimi yok.` });
-      res.json({ token: session.access_token, expiresAt: session.expires_at ?? Math.floor(Date.now() / 1000) + (session.expires_in ?? 3600), email });
+      keepSignedIn(req, res, session.refresh_token);
+      res.json({ token: session.access_token, expiresAt: endOf(session), email });
     } catch (err: any) {
       console.error("Admin Google sign-in error:", err?.message || err);
       res.status(502).json({ message: "Google girişi tamamlanmadı. Tekrar dene." });
     }
+  });
+
+  app.post("/api/admin/refresh", async (req: Request, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    const refreshToken = refreshTokenOf(req);
+    if (!refreshToken) return res.status(401).json({ message: "" });
+    if (!supabaseUrl || !signInKey) return res.status(503).json({ message: "Supabase bu sunucuda ayarlı değil." });
+    try {
+      const { status, session } = await askSupabase("refresh_token", { refresh_token: refreshToken });
+      // Busy or down is not "signed out": the cookie stays for the next try.
+      if (status === 429 || status >= 500) return res.status(502).json({ message: "Sunucuya ulaşılamadı. Sayfayı yenile." });
+      const email = session.user?.email?.toLowerCase();
+      if (status !== 200 || !session.access_token || !email) {
+        res.clearCookie(COOKIE, cookieOptions(req));
+        return res.status(401).json({ message: "Oturum sona erdi, yeniden giriş yap." });
+      }
+      if (!adminEmails().includes(email)) {
+        res.clearCookie(COOKIE, cookieOptions(req));
+        return res.status(403).json({ message: "Bu hesabın panele erişimi yok." });
+      }
+      keepSignedIn(req, res, session.refresh_token);
+      res.json({ token: session.access_token, expiresAt: endOf(session), email });
+    } catch (err: any) {
+      console.error("Admin refresh error:", err?.message || err);
+      res.status(502).json({ message: "Sunucuya ulaşılamadı. Sayfayı yenile." });
+    }
+  });
+
+  // Ends this browser's sign-in only; the same account stays signed in on the phone.
+  app.post("/api/admin/logout", async (req: Request, res: Response) => {
+    const refreshToken = refreshTokenOf(req);
+    res.clearCookie(COOKIE, cookieOptions(req));
+    if (refreshToken && supabaseUrl && signInKey) {
+      try {
+        const { session } = await askSupabase("refresh_token", { refresh_token: refreshToken });
+        if (session.access_token) {
+          await fetch(new URL("/auth/v1/logout?scope=local", supabaseUrl), {
+            method: "POST",
+            headers: { apikey: signInKey, Authorization: "Bearer " + session.access_token },
+            signal: AbortSignal.timeout(10_000),
+          });
+        }
+      } catch (err: any) {
+        console.error("Admin sign-out error:", err?.message || err);
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.get("/api/admin/overview", onlyTeam, async (_req: Request, res: Response) => {
@@ -480,11 +556,30 @@ const PAGE = `<!doctype html>
   function session() { try { const s = JSON.parse(sessionStorage.getItem(KEY) || 'null'); return s && s.expiresAt * 1000 > Date.now() + 30000 ? s : null; } catch { return null; } }
   function show(which) { $('login').classList.toggle('hidden', which !== 'login'); $('app').classList.toggle('hidden', which !== 'app'); }
 
+  // The hour is over, or this is a new tab: the cookie renews the sign-in.
+  async function renew() {
+    sessionStorage.removeItem(KEY);
+    const r = await fetch('/api/admin/refresh', { method: 'POST' }).catch(() => null);
+    const body = r ? await r.json().catch(() => ({})) : {};
+    if (r && r.ok) { sessionStorage.setItem(KEY, JSON.stringify(body)); return body; }
+    $('err').textContent = r ? body.message || '' : 'Sunucuya ulaşılamadı. Sayfayı yenile.';
+    return null;
+  }
+
   async function load() {
-    const s = session();
+    let s = session();
+    const fresh = !s;
+    if (!s) s = await renew();
     if (!s) return show('login');
+    $('err').textContent = '';
     $('when').textContent = 'Yükleniyor…';
-    const r = await fetch('/api/admin/overview', { headers: { Authorization: 'Bearer ' + s.token } });
+    const ask = () => fetch('/api/admin/overview', { headers: { Authorization: 'Bearer ' + s.token } });
+    let r = await ask();
+    if (r.status === 401 && !fresh) {
+      s = await renew();
+      if (!s) return show('login');
+      r = await ask();
+    }
     const body = await r.json().catch(() => ({}));
     if (r.status === 401 || r.status === 403) { sessionStorage.removeItem(KEY); $('err').textContent = body.message || ''; return show('login'); }
     if (!r.ok) { $('when').textContent = body.message || 'Hata'; return; }
@@ -632,7 +727,10 @@ const PAGE = `<!doctype html>
   for (const id of ['buyChip', 'peopleChip']) $(id).addEventListener('click', () => { view = null; render(); });
   $('morePeople').addEventListener('click', () => { peopleShown += 100; render(); });
   $('reload').addEventListener('click', load);
-  $('out').addEventListener('click', () => { sessionStorage.removeItem(KEY); data = null; show('login'); });
+  $('out').addEventListener('click', () => {
+    sessionStorage.removeItem(KEY); data = null; $('err').textContent = ''; show('login');
+    fetch('/api/admin/logout', { method: 'POST' }).catch(() => {});
+  });
   start();
 })();
 </script>
